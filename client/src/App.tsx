@@ -64,7 +64,7 @@ function App() {
         : <main className="auth-loading">
           <span className="brand-mark"><Sparkles size={18} fill="currentColor" /></span>
           {unreachable ? <>
-            <p role="status">Cannot reach NovaChat. You are still signed in, and we keep trying.</p>
+            <p role="status">Cannot reach NovaChat yet. If the server was asleep, it needs about a minute to wake up. You are still signed in, and we keep trying.</p>
             <div className="auth-loading-actions">
               <button className="primary-button" onClick={() => setAttempt(value => value + 1)}>Try now</button>
               <button className="load-older" onClick={logout}>Log out</button>

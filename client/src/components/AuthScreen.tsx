@@ -2,6 +2,7 @@ import { useState, type FormEvent } from 'react'
 import { Check, ChevronRight, Eye, EyeOff, Sparkles } from 'lucide-react'
 import { api } from '../services/api'
 import type { AuthResponse } from '../services/types'
+import { useServerWaking } from '../hooks/useServerWaking'
 
 type Mode = 'login' | 'register'
 type LoginStep = 'email' | 'password'
@@ -17,6 +18,7 @@ export function AuthScreen({ onAuthenticated }: { onAuthenticated: (data: AuthRe
   const [showPassword, setShowPassword] = useState(false)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const waking = useServerWaking()
 
   const registering = mode === 'register'
   const askingEmail = !registering && step === 'email'
@@ -105,6 +107,7 @@ export function AuthScreen({ onAuthenticated }: { onAuthenticated: (data: AuthRe
             <input id="auth-confirm" type={showPassword ? 'text' : 'password'} autoComplete="new-password" value={confirmPassword} onChange={event => setConfirmPassword(event.target.value)} required maxLength={72} />
           </>}
 
+          {waking && <div className="auth-waking" role="status">The NovaChat server is waking up. This can take about a minute.</div>}
           {error && <div className="auth-error" role="alert">{error}</div>}
           <button className="primary-button auth-submit" type="submit" disabled={busy}>{buttonText} <ChevronRight size={16} /></button>
         </form>

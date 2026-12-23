@@ -1119,6 +1119,8 @@ textarea::placeholder { color: var(--muted); opacity: 1; }
   line-height: 1.45;
 }
 
+.auth-waking { margin-top: 14px; padding: 11px 13px; border-radius: 11px; background: var(--accent-soft); font-size: 13px; line-height: 1.45; }
+
 .auth-switch { margin-top: 20px; color: var(--muted); font-size: 14px; text-align: center; }
 .auth-privacy svg { color: var(--online); }
 

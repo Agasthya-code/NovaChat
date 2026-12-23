@@ -69,8 +69,8 @@ function check(condition, message) {
 }
 
 /** Sends a request exactly as given and returns the status, so error answers can be checked. */
-async function rawRequest(baseUrl, path, { token, ...options } = {}) {
-  const response = await fetch(`${baseUrl}${path}`, { ...options, headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) } })
+async function rawRequest(baseUrl, path, { token, headers, ...options } = {}) {
+  const response = await fetch(`${baseUrl}${path}`, { ...options, headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}), ...headers } })
   return { status: response.status, headers: response.headers, body: await response.json().catch(() => ({})) }
 }
 
@@ -264,9 +264,10 @@ try {
   // C's refused message above counts too, unless 10 seconds have passed since.
   check([9, 10].includes(accepted.length) && burst.at(-1).error?.includes('too quickly'), `The message limit let ${accepted.length} of 15 through`)
   check(accepted.every((message, index) => index === 0 || message.createdAt > accepted[index - 1].createdAt), 'Fast messages were saved out of order')
-  const wrongLogin = () => rawRequest(backendUrl, '/api/auth/login', { method: 'POST', body: JSON.stringify({ email: `userc-${suffix}@test.invalid`, password: 'wrong-password' }) })
+  const wrongLogin = headers => rawRequest(backendUrl, '/api/auth/login', { method: 'POST', headers, body: JSON.stringify({ email: `userc-${suffix}@test.invalid`, password: 'wrong-password' }) })
   for (let attempt = 1; attempt <= 10; attempt++) check((await wrongLogin()).status === 401, `Wrong login ${attempt} should return 401`)
   check((await wrongLogin()).status === 429, 'The 11th wrong login was not limited')
+  check((await wrongLogin({ 'cf-connecting-ip': '203.0.113.9', 'x-forwarded-for': '203.0.113.9' })).status === 429, 'A made-up address header got around the login limit')
   check((await rawRequest(backendUrl, '/api/auth/login', { method: 'POST', body: JSON.stringify({ email: `usera-${suffix}@test.invalid`, password }) })).status === 200, 'The login limit blocked a different account')
 
   // A bad session is reported with a code, so the client can tell it from a network error.
@@ -389,6 +390,24 @@ try {
   check(await runNode('src/scripts/importSqlite.js', oldDbPath) === 0 && await Message.countDocuments({ conversationId: 'old-chat' }) === 0, 'A second import added messages again')
   check(!(await User.exists({ _id: 'id-clash' })) && (await signIn(newPassword)).status === 200, 'The import replaced an existing account')
 
+  // The same server with the settings it has on Render.
+  const website = 'https://novachat.example'
+  const onlinePort = await freePort()
+  const onlineUrl = `http://127.0.0.1:${onlinePort}`
+  const onlineProcess = spawn(process.execPath, ['src/server.js'], { cwd: resolve(here, '..'), stdio: 'inherit', env: { ...process.env, NODE_ENV: 'production', PORT: String(onlinePort), HOST: '127.0.0.1', CLIENT_ORIGIN: `${website}/`, CLIENT_IP_HEADER: 'cf-connecting-ip', MONGODB_URI: mongo.getUri(), JWT_SECRET: randomUUID() } })
+  processes.push(onlineProcess)
+  await waitForHttp(`${onlineUrl}/api/health`, onlineProcess, 'Production server')
+  for (const [origin, allowed] of [[website, website], ['https://other.example', null], ['http://localhost:5173', null]]) {
+    const preflight = await fetch(`${onlineUrl}/api/auth/login`, { method: 'OPTIONS', headers: { origin, 'access-control-request-method': 'POST', 'access-control-request-headers': 'content-type,authorization' } })
+    check(preflight.headers.get('access-control-allow-origin') === allowed, `In production the answer for the website ${origin} was wrong`)
+  }
+  const dana = { name: 'Dana', username: `dana_${suffix}`, email: `dana-${suffix}@test.invalid`, password }
+  check((await rawRequest(onlineUrl, '/api/auth/register', { method: 'POST', body: JSON.stringify(dana) })).status === 201, 'Registration failed in production')
+  check(await mongoose.connection.useDb('novachat').collection('users').countDocuments() === 1, 'An address without a database name did not use the database "novachat"')
+  const guessFrom = async address => (await rawRequest(onlineUrl, '/api/auth/login', { method: 'POST', headers: { 'cf-connecting-ip': address, 'x-forwarded-for': randomUUID() }, body: JSON.stringify({ email: dana.email, password: 'wrong-password' }) })).status
+  for (let attempt = 1; attempt <= 10; attempt++) check(await guessFrom('203.0.113.1') === 401, `Wrong production login ${attempt} should return 401`)
+  check(await guessFrom('203.0.113.1') === 429 && await guessFrom('203.0.113.2') === 401, 'The login limit does not count each visitor separately in production')
+
   // Windows ends a process at once, so a clean stop can only be checked elsewhere.
   if (process.platform !== 'win32') {
     const stopped = new Promise(done => serverProcess.once('exit', done))
@@ -399,6 +418,7 @@ try {
   console.log('PASS: start-up rules, Vite proxy/CORS, registration, bcrypt, login, search, chat requests, live two-way messaging, ticks, and deletion from the server after delivery.')
   console.log('PASS: 400 for bad input, security headers, malformed messages, outsider access, private online status, waiting messages, message and login limits, and invalid sessions.')
   console.log('PASS: declining and ending chats, profiles, reports, admin rules and privacy, suspend and restore, password change and reset, and the import of old SQLite data.')
+  console.log('PASS: production settings: only your website is allowed, the database name, and login limits for each visitor.')
 } catch (error) {
   console.error('FAIL:', error.message, error.cause?.message ?? '')
   process.exitCode = 1

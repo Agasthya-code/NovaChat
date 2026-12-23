@@ -4,9 +4,12 @@ import { Message } from '../models/Message.js'
 import { Report } from '../models/Report.js'
 import { User } from '../models/User.js'
 
+/** The address that Atlas shows names no database, and MongoDB would then use one called "test". */
+const namesDatabase = uri => /^mongodb(\+srv)?:\/\/[^/]+\/[^?]/i.test(uri)
+
 /** Connects, then makes sure every index exists. The unique ones stop duplicate accounts. */
 export async function connectDatabase(uri) {
-  await mongoose.connect(uri, { serverSelectionTimeoutMS: 10_000, maxPoolSize: 20 })
+  await mongoose.connect(uri, { serverSelectionTimeoutMS: 10_000, maxPoolSize: 20, ...(namesDatabase(uri) ? {} : { dbName: 'novachat' }) })
   await Promise.all([User, Conversation, Message, Report].map(model => model.init()))
 }
 
@@ -18,8 +21,8 @@ export const hidePassword = text => String(text).replace(/(mongodb(?:\+srv)?:\/\
 export function explainConnectionError(error) {
   return [
     `[NovaChat] Could not connect to MongoDB: ${hidePassword(error.message)}`,
-    'If you use Atlas, check that MONGODB_URI in server/.env has the right user name and password,',
-    'and that Network Access in Atlas allows your current IP address.',
+    'If you use Atlas, check that MONGODB_URI has the right user name and password,',
+    'and that Network Access in Atlas allows the address of this computer or hosting service.',
   ].join('\n')
 }
 

@@ -32,7 +32,7 @@ npm install
 npm run dev
 ```
 
-Open the Vite URL, normally `http://localhost:5173` or `http://127.0.0.1:5173`. HTTP requests under `/api` and Socket.IO under `/socket.io` use Vite's same-origin proxy to reach the backend, including when Vite selects port 5174. Set `VITE_API_PROXY_TARGET` in `client\.env` if the backend uses another port. For direct connections, set `VITE_API_URL` and `VITE_SOCKET_URL`; in that mode, add the exact frontend origin to `CLIENT_ORIGIN` in `server\.env`.
+Open the Vite URL, normally `http://localhost:5173` or `http://127.0.0.1:5173`. HTTP requests under `/api` and Socket.IO under `/socket.io` use Vite's same-origin proxy to reach the backend, including when Vite selects port 5174. Set `VITE_API_PROXY_TARGET` in `client\.env` if the backend uses another port. For direct connections, set `VITE_API_URL` (Socket.IO then uses the same server); in that mode, add the exact frontend origin to `CLIENT_ORIGIN` in `server\.env`.
 
 ## Database
 
@@ -108,6 +108,36 @@ npm run make-admin your_username
 
 If someone forgets their password, `npm run reset-password their_username` prints a temporary one and signs them out everywhere.
 
+## Put it online
+
+The website runs on Vercel, the server on Render and the database on MongoDB Atlas. All three have a free plan. Set them up in this order: Atlas, Render, Vercel, then `CLIENT_ORIGIN` on Render.
+
+`render.yaml` describes the server for Render (**New > Blueprint**). `client/vercel.json` holds the build settings and security headers for Vercel, where the **Root Directory** must be `client`.
+
+| Where | Name | Value |
+| --- | --- | --- |
+| Render | `MONGODB_URI` | The address from Atlas, with your password in it. Secret. |
+| Render | `CLIENT_ORIGIN` | The website, such as `https://your-site.vercel.app`. Only this website may use the server. Separate several with commas. |
+| Render | `JWT_SECRET` | Render creates it. Secret. |
+| Render | `CLIENT_IP_HEADER` | Set by `render.yaml`. Tells the sign-in limits where to find the visitor's address. Leave it out everywhere else. |
+| Vercel | `VITE_API_URL` | The server, such as `https://novachat-api.onrender.com/api`. Not secret: it is part of the website. |
+
+- After a change on Vercel, redeploy. The address is built into the website.
+- The security policy in `client/vercel.json` lets the website connect only to `onrender.com`. If you give the server its own domain, change `connect-src` there.
+- Once both services are connected to GitHub, every push to `main` goes live.
+- The free Render server sleeps after 15 minutes without visitors and needs about a minute to wake up. The website says so while it waits.
+
+To run a script against the online database, use a new PowerShell window. `Read-Host` keeps the password out of the PowerShell history:
+
+```powershell
+cd E:\NovaChat\server
+$env:MONGODB_URI = Read-Host "Paste the Atlas address"
+npm run import-sqlite
+npm run make-admin your_username
+```
+
+Close that window afterwards. In it, every script and `npm run dev` would use the online database.
+
 ## Limits
 
 | Action | Limit |
@@ -132,7 +162,7 @@ cd E:\NovaChat\server
 npm run selftest
 ```
 
-The self-test uses its own temporary MongoDB, API server and Vite server, and never touches your data. It covers the start-up rules, accounts, search, chat requests, live messaging, ticks, deletion after delivery, waiting messages, declined and ended chats, bad input, access by other users, the limits above, profiles, reports, administrator rules, suspension, password changes, and the SQLite import. It does not open a browser, so it does not test saving chats on the device.
+The self-test uses its own temporary MongoDB, API server and Vite server, and never touches your data. It covers the start-up rules, accounts, search, chat requests, live messaging, ticks, deletion after delivery, waiting messages, declined and ended chats, bad input, access by other users, the limits above, profiles, reports, administrator rules, suspension, password changes, the SQLite import, and the production settings. It does not open a browser, so it does not test saving chats on the device.
 
 ## Current scope
 

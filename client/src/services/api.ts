@@ -1,5 +1,6 @@
 const apiBase = (import.meta.env.VITE_API_URL || '/api').replace(/\/$/, '')
-export const socketBase = import.meta.env.VITE_SOCKET_URL || window.location.origin
+// Socket.IO runs on the same server as the API, so its address follows from VITE_API_URL.
+export const socketBase = import.meta.env.VITE_SOCKET_URL || new URL(apiBase, window.location.origin).origin
 
 /** `status` is the HTTP status, or 0 when the server could not be reached. */
 export class ApiError extends Error {

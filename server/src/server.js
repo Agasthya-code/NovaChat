@@ -22,7 +22,10 @@ const { Server } = socketModule
 const app = express()
 
 const configuredOrigins = (process.env.CLIENT_ORIGIN || 'http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174')
-  .split(',').map(origin => origin.trim()).filter(Boolean)
+  .split(',').map(origin => origin.trim().replace(/\/+$/, '')).filter(Boolean) // browsers send no slash at the end
+if (process.env.NODE_ENV === 'production' && !process.env.CLIENT_ORIGIN) {
+  console.warn('[NovaChat] Warning: CLIENT_ORIGIN is missing, so no website can use this server. Set it to the address of your website.')
+}
 function isAllowedOrigin(origin) {
   if (!origin || configuredOrigins.includes(origin)) return true
   if (process.env.NODE_ENV === 'production') return false
@@ -38,7 +41,7 @@ const onlineUsers = new Map()
 app.set('io', io)
 app.set('onlineUsers', onlineUsers)
 app.use(helmetModule.default()) // secure HTTP headers
-app.use(cors({ origin: checkOrigin }))
+app.use(cors({ origin: checkOrigin, maxAge: 3600 }))
 app.use(express.json({ limit: '16kb' }))
 // Without a JSON body Express leaves req.body undefined. An empty object lets each
 // route's own checks answer 400.

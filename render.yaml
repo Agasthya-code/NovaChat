@@ -1,0 +1,28 @@
+# Tells Render how to run the NovaChat server. Dashboard: New > Blueprint.
+# Values with "sync: false" are typed into the dashboard and never stored in Git.
+services:
+  - type: web
+    name: novachat-api
+    runtime: node
+    plan: free
+    region: singapore # cannot be changed later
+    rootDir: server
+    buildCommand: npm ci --omit=dev
+    startCommand: npm start
+    healthCheckPath: /api/health
+    autoDeployTrigger: commit
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: "24"
+      - key: JWT_SECRET
+        generateValue: true
+      - key: MONGODB_URI
+        sync: false
+      # The address of the website on Vercel, for example https://novachat.vercel.app
+      - key: CLIENT_ORIGIN
+        sync: false
+      # Render's traffic comes through Cloudflare, which writes the visitor's address here.
+      - key: CLIENT_IP_HEADER
+        value: cf-connecting-ip
