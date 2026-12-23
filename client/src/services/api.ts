@@ -1,6 +1,20 @@
 const apiBase = (import.meta.env.VITE_API_URL || '/api').replace(/\/$/, '')
 export const socketBase = import.meta.env.VITE_SOCKET_URL || window.location.origin
 
+/** `status` is the HTTP status, or 0 when the server could not be reached. */
+export class ApiError extends Error {
+  status: number
+  constructor(message: string, status: number) {
+    super(message)
+    this.status = status
+  }
+}
+
+/** Only this means "sign in again". A network problem or a server fault does not. */
+export const isInvalidSession = (reason: unknown) => reason instanceof ApiError && reason.status === 401
+
+export const errorText = (reason: unknown, fallback: string) => reason instanceof Error && reason.message ? reason.message : fallback
+
 export async function api<T>(path: string, token?: string, options: RequestInit = {}): Promise<T> {
   let response: Response
   try {
@@ -13,9 +27,12 @@ export async function api<T>(path: string, token?: string, options: RequestInit 
       },
     })
   } catch {
-    throw new Error('Cannot reach the NovaChat API. Make sure the backend is running on port 3001 and restart the Vite dev server.')
+    throw new ApiError('Cannot reach NovaChat. Check your connection and try again.', 0)
   }
   const body = await response.json().catch(() => ({})) as T & { error?: string }
-  if (!response.ok) throw new Error(body.error ?? 'The request could not be completed.')
+  if (!response.ok) {
+    const fallback = response.status >= 500 ? 'NovaChat is not responding. Try again in a moment.' : 'The request could not be completed.'
+    throw new ApiError(body.error ?? fallback, response.status)
+  }
   return body
 }

@@ -30,6 +30,10 @@ export interface AuthResponse {
   user: User
 }
 
-export interface SearchResponseUser extends User {
-  online: boolean
+/** `online` is only present for people who already share a chat with you. */
+export type SearchResponseUser = User
+
+export interface MessagePage {
+  messages: Message[]
+  hasMore: boolean
 }

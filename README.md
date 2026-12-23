@@ -13,7 +13,7 @@ cd E:\NovaChat\server
 Copy-Item .env.example .env
 ```
 
-Set `JWT_SECRET` in `server\.env` to a long, random secret. In local development the backend binds only to `127.0.0.1`; set `HOST=0.0.0.0` only when you need other devices on your network to reach it. Then start the API:
+Set `JWT_SECRET` in `server\.env` to a long, random secret. The server refuses to start while it is missing or still the example value. Create one with `node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"`. In local development the backend binds only to `127.0.0.1`; set `HOST=0.0.0.0` only when you need other devices on your network to reach it. Then start the API:
 
 ```powershell
 npm install
@@ -54,10 +54,20 @@ All private routes require `Authorization: Bearer <JWT>`.
 | GET | `/api/users/search?q=...` | Search other registered users by name or username |
 | GET | `/api/conversations` | List the user's conversations |
 | POST | `/api/conversations` | Create or retrieve a one-to-one conversation (`{ "userId": "..." }`) |
-| GET | `/api/conversations/:id/messages` | Load conversation history; supports `limit` and `before` |
+| GET | `/api/conversations/:id/messages` | Load a page of history, oldest first, as `{ messages, hasMore }`. `before` is the id of the oldest message you have; `limit` is 1–100 (default 50) |
 | POST | `/api/conversations/:id/read` | Mark received messages as read |
 
-Socket.IO also requires the JWT in the handshake auth payload (`{ token }`). Client events are `message:send`, `message:read`, and `typing:set`; server events include `message:new`, `message:status`, `typing:update`, and `presence:update`. Conversation membership is checked before private message and typing events are accepted.
+Socket.IO also requires the JWT in the handshake auth payload (`{ token }`). Client events are `message:send`, `message:read`, and `typing:set`; server events include `message:new`, `message:status`, `typing:update`, and `presence:update`. Conversation membership is checked before private message and typing events are accepted. `presence:update` goes only to people who share a chat with that user. A rejected session arrives as a `connect_error` with `data.code` set to `INVALID_SESSION`.
+
+## Limits
+
+| Action | Limit |
+| --- | --- |
+| Failed sign-ins | 10 per email and address, and 50 per address, every 15 minutes |
+| New accounts | 20 per address every hour |
+| Messages | 10 per user every 10 seconds, up to 4000 characters each |
+
+Going over an HTTP limit returns 429. The counters are kept in memory, so they reset when the server restarts.
 
 ## Verification
 
@@ -69,7 +79,7 @@ cd E:\NovaChat\server
 npm run selftest
 ```
 
-The self-test starts an isolated backend and Vite server with a temporary SQLite database, creates two accounts with generated test passwords, checks the health endpoint and local proxy/CORS, rejects a duplicate email, logs in, searches users, creates a conversation, exchanges messages over two authenticated sockets, checks a read receipt, and confirms persisted history after re-authentication. It does not add test accounts to the normal application database.
+The self-test starts an isolated backend and Vite server with a temporary SQLite database, creates two accounts with generated test passwords, checks the health endpoint and local proxy/CORS, rejects a duplicate email, logs in, searches users, creates a conversation, exchanges messages over two authenticated sockets, checks a read receipt, and confirms persisted history after re-authentication. It also checks the `JWT_SECRET` start-up rule, 400 answers for bad input, malformed socket messages, access by a third user, private online status, delivery after a reconnect, older-message paging, and the limits above. It does not add test accounts to the normal application database.
 
 ## Current scope
 

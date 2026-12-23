@@ -2,6 +2,7 @@ import { Router } from 'express'
 import { randomUUID } from 'node:crypto'
 import { db, isConversationMember } from '../config/database.js'
 import { authenticate } from '../middleware/auth.js'
+import { listMessages, markRead } from '../services/messages.js'
 
 const router = Router()
 router.use(authenticate)
@@ -14,7 +15,7 @@ router.get('/', (req, res) => {
     JOIN conversation_participants mine ON mine.conversation_id = c.id AND mine.user_id = ?
     JOIN conversation_participants peer ON peer.conversation_id = c.id AND peer.user_id != ?
     JOIN users other ON other.id = peer.user_id
-    LEFT JOIN messages m ON m.id = (SELECT id FROM messages WHERE conversation_id = c.id ORDER BY created_at DESC, rowid DESC LIMIT 1)
+    LEFT JOIN messages m ON m.id = (SELECT id FROM messages WHERE conversation_id = c.id ORDER BY created_at DESC, id DESC LIMIT 1)
     ORDER BY COALESCE(m.created_at, c.created_at) DESC`).all(req.userId, req.userId, req.userId)
   const online = req.app.get('onlineUsers')
   res.json({ conversations: rows.map(({ id, createdAt, userId, name, username, avatar, lastId, lastMessage, lastAt, lastSenderId, unread }) => ({ id, createdAt, user: { id: userId, name, username, avatar, online: online.has(userId) }, lastMessage: lastId ? { id: lastId, content: lastMessage, createdAt: lastAt, senderId: lastSenderId } : null, unread })) })
@@ -44,21 +45,15 @@ router.post('/', (req, res) => {
 router.get('/:id/messages', (req, res) => {
   if (!isConversationMember(req.params.id, req.userId)) return res.status(404).json({ error: 'Conversation not found.' })
   const limit = Math.min(Math.max(Number.parseInt(req.query.limit, 10) || 50, 1), 100)
-  const before = typeof req.query.before === 'string' ? req.query.before : null
-  const rows = before
-    ? db.prepare('SELECT id, conversation_id AS conversationId, sender_id AS senderId, content, created_at AS createdAt, delivered_at AS deliveredAt, read_at AS readAt FROM messages WHERE conversation_id = ? AND created_at < ? ORDER BY created_at DESC LIMIT ?').all(req.params.id, before, limit)
-    : db.prepare('SELECT id, conversation_id AS conversationId, sender_id AS senderId, content, created_at AS createdAt, delivered_at AS deliveredAt, read_at AS readAt FROM messages WHERE conversation_id = ? ORDER BY created_at DESC LIMIT ?').all(req.params.id, limit)
-  res.json({ messages: rows.reverse() })
+  const before = typeof req.query.before === 'string' ? req.query.before : ''
+  const page = listMessages(req.params.id, { limit, before })
+  if (!page) return res.status(400).json({ error: 'The "before" message was not found in this conversation.' })
+  res.json(page)
 })
 
 router.post('/:id/read', (req, res) => {
   if (!isConversationMember(req.params.id, req.userId)) return res.status(404).json({ error: 'Conversation not found.' })
-  const now = new Date().toISOString()
-  const changed = db.prepare('UPDATE messages SET read_at = ? WHERE conversation_id = ? AND sender_id != ? AND read_at IS NULL').run(now, req.params.id, req.userId)
-  const senders = db.prepare('SELECT DISTINCT sender_id AS senderId FROM messages WHERE conversation_id = ? AND sender_id != ?').all(req.params.id, req.userId)
-  const io = req.app.get('io')
-  for (const sender of senders) io.to(`user:${sender.senderId}`).emit('message:status', { conversationId: req.params.id, status: 'read', at: now })
-  res.json({ updated: changed.changes, readAt: now })
+  res.json(markRead(req.app.get('io'), req.params.id, req.userId))
 })
 
 export default router

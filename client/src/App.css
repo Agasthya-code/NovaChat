@@ -485,6 +485,7 @@ textarea::placeholder { color: var(--muted); opacity: 1; }
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overflow-anchor: none;     /* MessageFeed.tsx keeps the scroll position itself */
   padding: 26px 6% 18px;
 }
 
@@ -563,6 +564,37 @@ textarea::placeholder { color: var(--muted); opacity: 1; }
   border-radius: 16px;
   background: var(--accent-soft);
   color: var(--accent-text);
+}
+
+.load-older {
+  align-self: center;
+  min-height: 38px;
+  padding: 0 16px;
+  border: 1px solid var(--line);
+  border-radius: 19px;
+  background: var(--glass);
+  color: var(--accent-text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.load-older:hover { border-color: var(--accent-line); }
+.load-older:disabled { opacity: 0.6; cursor: default; }
+
+.connection-notice {
+  position: fixed;
+  top: 12px;
+  left: 50%;
+  z-index: 9;
+  padding: 9px 16px;
+  border: 1px solid var(--accent-line);
+  border-radius: 20px;
+  background: var(--glass-solid);
+  box-shadow: var(--shadow);
+  font-size: 13px;
+  white-space: nowrap;
+  transform: translateX(-50%);
+  animation: appear 0.2s 1.5s both;   /* a brief drop shows nothing */
 }
 
 .typing-indicator {
@@ -775,7 +807,7 @@ textarea::placeholder { color: var(--muted); opacity: 1; }
 .toast {
   position: fixed;
   right: 22px;
-  bottom: 22px;
+  bottom: 112px;             /* above the message box, so it never covers Send */
   z-index: 10;
   max-width: min(420px, calc(100vw - 28px));
   display: flex;
@@ -966,9 +998,19 @@ textarea::placeholder { color: var(--muted); opacity: 1; }
 .auth-loading {
   height: 100dvh;
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 12px;
+  gap: 16px;
+  padding: 20px;
+  text-align: center;
+}
+
+.auth-loading p { margin: 0; }
+.auth-loading-actions { display: flex; align-items: center; gap: 10px; }
+
+@keyframes appear {
+  from { opacity: 0; }
 }
 
 @keyframes rise {

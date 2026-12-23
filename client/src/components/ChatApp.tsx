@@ -1,0 +1,181 @@
+import { useCallback, useEffect, useMemo, useState, type KeyboardEvent } from 'react'
+import { ArrowLeft, ChevronLeft, ChevronRight, Info, LogOut, Moon, PanelRightClose, Plus, Search, Send, Smile, Sparkles, Sun, X } from 'lucide-react'
+import { useChat } from '../hooks/useChat'
+import { formatTime } from '../lib/format'
+import type { Theme } from '../lib/theme'
+import { api, errorText, isInvalidSession } from '../services/api'
+import type { SearchResponseUser, User } from '../services/types'
+import { Avatar } from './Avatar'
+import { ContactPanel } from './ContactPanel'
+import { MessageFeed } from './MessageFeed'
+import { NewMessageDialog } from './NewMessageDialog'
+
+const shortcutLabel = /Mac|iPhone|iPad/.test(navigator.userAgent) ? '⌘ K' : 'Ctrl K'
+
+interface Props {
+  token: string
+  user: User
+  theme: Theme
+  toggleTheme: () => void
+  notify: (text: string) => void
+  onLogout: () => void
+  onInvalidSession: () => void
+}
+
+/** The signed-in screen. It is removed on logout, which also clears all chat data from memory. */
+export function ChatApp({ token, user, theme, toggleTheme, notify, onLogout, onInvalidSession }: Props) {
+  const {
+    conversations, active, messages, status, hasOlder, loadingOlder, typing, connected, draft,
+    setDraft, send, loadOlder, openConversation, startConversation, closeConversation,
+  } = useChat({ token, user, notify, onInvalidSession })
+  const light = theme === 'light'
+  const [query, setQuery] = useState('')
+  const [people, setPeople] = useState<SearchResponseUser[]>([])
+  const [infoOpen, setInfoOpen] = useState(() => window.matchMedia('(min-width: 1051px)').matches)
+  const [collapsed, setCollapsed] = useState(false)
+  const [emojiOpen, setEmojiOpen] = useState(false)
+  const [newChatOpen, setNewChatOpen] = useState(false)
+  const [newQuery, setNewQuery] = useState('')
+  const [newPeople, setNewPeople] = useState<SearchResponseUser[]>([])
+  const filteredConversations = useMemo(() => conversations.filter(conversation => `${conversation.user.name} ${conversation.user.username} ${conversation.lastMessage?.content ?? ''}`.toLowerCase().includes(query.toLowerCase())), [conversations, query])
+
+  const openNewMessage = useCallback(() => { setNewQuery(''); setNewPeople([]); setNewChatOpen(true) }, [])
+
+  // Ctrl+K (or Cmd+K on a Mac) opens "New message" from anywhere in the app.
+  useEffect(() => {
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'k') {
+        event.preventDefault() // otherwise some browsers jump to their own search bar
+        openNewMessage()
+      } else if (event.key === 'Escape') setEmojiOpen(false)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [openNewMessage])
+
+  /** Waits for a pause in typing, then searches. Returns a function that cancels it. */
+  const searchUsers = useCallback((search: string, setResults: (users: SearchResponseUser[]) => void) => {
+    let cancelled = false
+    const text = search.trim()
+    const timer = window.setTimeout(async () => {
+      if (text.length < 2) return setResults([])
+      try {
+        const result = await api<{ users: SearchResponseUser[] }>(`/users/search?q=${encodeURIComponent(text)}`, token)
+        if (!cancelled) setResults(result.users)
+      } catch (reason) {
+        if (cancelled) return
+        if (isInvalidSession(reason)) onInvalidSession()
+        else notify(errorText(reason, 'User search failed.'))
+      }
+    }, 250)
+    return () => { cancelled = true; window.clearTimeout(timer) }
+  }, [token, notify, onInvalidSession])
+
+  useEffect(() => searchUsers(query, setPeople), [query, searchUsers])
+  useEffect(() => searchUsers(newQuery, setNewPeople), [newQuery, searchUsers])
+
+  const choosePerson = async (person: SearchResponseUser) => {
+    if (await startConversation(person.id)) { setNewChatOpen(false); setQuery('') }
+  }
+
+  const onComposerKey = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    // While an input method (for example Hindi or Japanese) is composing, Enter picks a word.
+    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); send() }
+  }
+
+  const searching = query.trim().length >= 2
+
+  return <main className="app-shell">
+    <aside className={`sidebar ${collapsed ? 'collapsed' : ''} ${active ? 'mobile-hidden' : ''}`}>
+      <div className="brand">
+        <button className="brand-home" title="Show welcome screen" onClick={closeConversation}>
+          <span className="brand-mark"><Sparkles size={17} fill="currentColor" /></span>
+          {!collapsed && <span className="brand-name">nova<span>chat</span></span>}
+        </button>
+        {!collapsed && <button className="icon-button collapse-btn" aria-label="Collapse sidebar" onClick={() => setCollapsed(true)}><ChevronLeft size={17} /></button>}
+      </div>
+      {collapsed && <button className="icon-button expand-btn" aria-label="Expand sidebar" onClick={() => setCollapsed(false)}><ChevronRight size={17} /></button>}
+      <button className="new-chat" onClick={openNewMessage} aria-label="New message" title={`New message (${shortcutLabel})`}>
+        <Plus size={18} />{!collapsed && <><span>New message</span><kbd>{shortcutLabel}</kbd></>}
+      </button>
+      {!collapsed && <div className="search-box">
+        <Search size={16} />
+        <input placeholder="Search people & chats" aria-label="Search people and chats" value={query} onChange={event => setQuery(event.target.value)} />
+        {query && <button className="icon-button" aria-label="Clear search" onClick={() => setQuery('')}><X size={15} /></button>}
+      </div>}
+
+      {!collapsed && searching && people.length > 0 && <>
+        <div className="section-heading">PEOPLE</div>
+        <div className="people-results">{people.map(person => <button key={person.id} className="conversation" onClick={() => void choosePerson(person)}>
+          <Avatar user={person} />
+          <div className="conversation-copy">
+            <div className="conversation-top"><b>{person.name}</b><span className="search-online">{person.online ? 'Online' : ''}</span></div>
+            <div className="conversation-bottom"><span>@{person.username}</span></div>
+          </div>
+        </button>)}</div>
+      </>}
+
+      {!collapsed && filteredConversations.length > 0 && <div className="section-heading">MESSAGES</div>}
+      <nav className="conversation-list" aria-label="Conversations">
+        {filteredConversations.map(conversation => <button key={conversation.id} className={`conversation ${active?.id === conversation.id ? 'selected' : ''}`} onClick={() => void openConversation(conversation.id)} title={collapsed ? conversation.user.name : undefined}>
+          <Avatar user={conversation.user} />
+          <div className="conversation-copy">
+            <div className="conversation-top"><b>{conversation.user.name}</b><time>{formatTime(conversation.lastMessage?.createdAt ?? conversation.createdAt)}</time></div>
+            <div className="conversation-bottom">
+              <span>{conversation.lastMessage ? `${conversation.lastMessage.senderId === user.id ? 'You: ' : ''}${conversation.lastMessage.content}` : 'Start a conversation'}</span>
+              {conversation.unread > 0 && <i className="unread" aria-label={`${conversation.unread} unread`}>{conversation.unread}</i>}
+            </div>
+          </div>
+        </button>)}
+        {!collapsed && filteredConversations.length === 0 && !searching && <div className="no-results">{query ? 'No matching chats.' : <>No conversations yet.<br />Search for someone to say hello.</>}</div>}
+        {!collapsed && searching && people.length === 0 && filteredConversations.length === 0 && <div className="no-results">No people found</div>}
+      </nav>
+
+      <div className="sidebar-bottom">
+        <button className="settings-link" onClick={toggleTheme} aria-label={light ? 'Switch to dark theme' : 'Switch to light theme'}>
+          {light ? <Moon size={17} /> : <Sun size={17} />}{!collapsed && (light ? 'Dark appearance' : 'Light appearance')}
+        </button>
+        <div className="user-card">
+          {!collapsed && <><Avatar user={{ ...user, online: true }} /><div className="user-copy"><b>{user.name}</b><span>@{user.username}</span></div></>}
+          <button className="icon-button" title="Log out" aria-label="Log out" onClick={onLogout}><LogOut size={17} /></button>
+        </div>
+      </div>
+    </aside>
+
+    <section className={`chat-area ${!active ? 'mobile-hidden' : ''}`}>
+      {active ? <>
+        <header className="chat-header">
+          <button className="icon-button mobile-back" aria-label="Back to conversations" onClick={closeConversation}><ArrowLeft size={20} /></button>
+          <Avatar user={active.user} />
+          <div className="header-person"><b>{active.user.name}</b><span><i className={active.user.online ? 'status-online' : 'status-offline'} />{typing ? 'Typing…' : active.user.online ? 'Active now' : 'Offline'}</span></div>
+          <div className="header-actions">
+            <button className="icon-button" title="Contact details" aria-label="Contact details" aria-expanded={infoOpen} onClick={() => setInfoOpen(value => !value)}>{infoOpen ? <PanelRightClose size={18} /> : <Info size={18} />}</button>
+          </div>
+        </header>
+        <MessageFeed key={active.id} messages={messages} me={user} peer={active.user} typing={typing} status={status} hasOlder={hasOlder} loadingOlder={loadingOlder} onLoadOlder={() => void loadOlder()} onRetry={() => void openConversation(active.id)} />
+        <div className="composer-area">
+          <div className="composer">
+            <textarea rows={1} value={draft} maxLength={4000} onChange={event => setDraft(event.target.value)} onKeyDown={onComposerKey} aria-label="Message" placeholder={`Message ${active.user.name.split(' ')[0]}…`} />
+            <div className="composer-end">
+              <div className="emoji-wrap">
+                <button className="icon-button" title="Add emoji" aria-label="Add emoji" aria-expanded={emojiOpen} onClick={() => setEmojiOpen(value => !value)}><Smile size={19} /></button>
+                {emojiOpen && <div className="emoji-popover">{['✨', '😊', '❤️', '👋', '🔥', '🙌', '🎉', '😂'].map(emoji => <button key={emoji} onClick={() => { setDraft(draft + emoji); setEmojiOpen(false) }}>{emoji}</button>)}</div>}
+              </div>
+              <button className={`send-button ${draft.trim() ? 'ready' : ''}`} onClick={send} aria-label="Send message"><Send size={17} fill="currentColor" /></button>
+            </div>
+          </div>
+          <div className="composer-hint"><span><kbd>Enter</kbd> to send</span><span><kbd>Shift Enter</kbd> for a new line</span></div>
+        </div>
+      </> : <div className="welcome">
+        <div className="welcome-art"><div className="orbit orbit-one" /><div className="orbit orbit-two" /><div className="welcome-logo"><Sparkles size={30} fill="currentColor" /></div></div>
+        <h1>Good conversations<br />start <em>here.</em></h1>
+        <p>A quieter, more thoughtful place to stay close<br />to the people who matter.</p>
+        <button className="primary-button" onClick={openNewMessage}><Plus size={17} /> Start a conversation</button>
+      </div>}
+    </section>
+
+    {active && infoOpen && <ContactPanel user={active.user} onClose={() => setInfoOpen(false)} />}
+    {!connected && <div className="connection-notice" role="status">Reconnecting to NovaChat…</div>}
+    {newChatOpen && <NewMessageDialog query={newQuery} people={newPeople} onQueryChange={setNewQuery} onSelect={person => void choosePerson(person)} onClose={() => setNewChatOpen(false)} />}
+  </main>
+}

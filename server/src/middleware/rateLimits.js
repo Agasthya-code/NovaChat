@@ -1,0 +1,31 @@
+import { ipKeyGenerator, rateLimit } from 'express-rate-limit'
+
+const MINUTE = 60_000
+const shared = { standardHeaders: 'draft-8', legacyHeaders: false }
+
+/** Slows password guessing: 10 wrong passwords per email from one address. */
+export const loginLimiter = rateLimit({
+  ...shared,
+  windowMs: 15 * MINUTE,
+  limit: 10,
+  skipSuccessfulRequests: true,
+  // The key includes the address, so a stranger cannot lock you out of your own account.
+  keyGenerator: req => `${ipKeyGenerator(req.ip)}|${String(req.body?.email ?? '').trim().toLowerCase().slice(0, 254)}`,
+  message: { error: 'Too many failed sign-in attempts. Try again in 15 minutes.' },
+})
+
+/** Slows one address that tries many different emails. */
+export const loginAddressLimiter = rateLimit({
+  ...shared,
+  windowMs: 15 * MINUTE,
+  limit: 50,
+  skipSuccessfulRequests: true,
+  message: { error: 'Too many failed sign-in attempts. Try again in 15 minutes.' },
+})
+
+export const registerLimiter = rateLimit({
+  ...shared,
+  windowMs: 60 * MINUTE,
+  limit: 20,
+  message: { error: 'Too many new accounts from this network. Try again in an hour.' },
+})

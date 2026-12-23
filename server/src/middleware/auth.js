@@ -1,29 +1,29 @@
 import jwt from 'jsonwebtoken'
+import { jwtSecret } from '../config/env.js'
 
 export function signToken(userId) {
-  return jwt.sign({ sub: userId }, process.env.JWT_SECRET || 'dev-only-change-me', { expiresIn: '7d' })
+  return jwt.sign({ sub: userId }, jwtSecret, { expiresIn: '7d' })
 }
 
 export function authenticate(req, res, next) {
   const token = req.get('authorization')?.match(/^Bearer\s+(.+)$/i)?.[1]
   if (!token) return res.status(401).json({ error: 'Authentication required.' })
   try {
-    const payload = jwt.verify(token, process.env.JWT_SECRET || 'dev-only-change-me')
-    req.userId = payload.sub
-    next()
+    req.userId = jwt.verify(token, jwtSecret).sub
   } catch {
-    res.status(401).json({ error: 'Your session has expired. Please sign in again.' })
+    return res.status(401).json({ error: 'Your session has expired. Please sign in again.' })
   }
+  next()
 }
 
 export function authenticateSocket(socket, next) {
   try {
-    const token = socket.handshake.auth?.token
-    if (!token) return next(new Error('Authentication required'))
-    const payload = jwt.verify(token, process.env.JWT_SECRET || 'dev-only-change-me')
-    socket.userId = payload.sub
-    next()
+    socket.userId = jwt.verify(socket.handshake.auth?.token, jwtSecret).sub
   } catch {
-    next(new Error('Invalid or expired session'))
+    const error = new Error('Your session has expired. Please sign in again.')
+    // The client signs out only when it sees this code, never for a network problem.
+    error.data = { code: 'INVALID_SESSION' }
+    return next(error)
   }
+  next()
 }

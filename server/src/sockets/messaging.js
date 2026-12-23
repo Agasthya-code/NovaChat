@@ -1,55 +1,74 @@
-import { randomUUID } from 'node:crypto'
-import { db, isConversationMember } from '../config/database.js'
+import { isConversationMember } from '../config/database.js'
+import { createMessage, findPeerId, listPeerIds, markRead, markWaitingDelivered } from '../services/messages.js'
+import { createSpeedLimit } from '../utils/speedLimit.js'
+import { hasNullCharacter } from '../utils/text.js'
+
+const maySendMessage = createSpeedLimit({ limit: 10, windowMs: 10_000 })
+const maySendSignal = createSpeedLimit({ limit: 100, windowMs: 10_000 }) // typing and read updates
 
 export function installMessaging(io, onlineUsers) {
+  // Only people who share a chat with this user learn whether they are online.
+  const announcePresence = (userId, online) => {
+    for (const peerId of listPeerIds(userId)) io.to(`user:${peerId}`).emit('presence:update', { userId, online })
+  }
+
   io.on('connection', socket => {
     const userId = socket.userId
-    socket.join(`user:${userId}`)
-    const userSockets = onlineUsers.get(userId) ?? new Set()
-    userSockets.add(socket.id)
-    onlineUsers.set(userId, userSockets)
-    io.emit('presence:update', { userId, online: true })
 
-    socket.on('message:send', (payload, acknowledge = () => {}) => {
-      const conversationId = typeof payload?.conversationId === 'string' ? payload.conversationId : ''
-      const content = typeof payload?.content === 'string' ? payload.content.trim() : ''
-      if (!conversationId || !content || content.length > 4000) return acknowledge({ error: 'Message must contain 1–4000 characters.' })
-      if (!isConversationMember(conversationId, userId)) return acknowledge({ error: 'Conversation not found.' })
-      const participant = db.prepare('SELECT user_id AS userId FROM conversation_participants WHERE conversation_id = ? AND user_id != ?').get(conversationId, userId)
-      if (!participant) return acknowledge({ error: 'Conversation recipient not found.' })
-      const id = randomUUID()
-      const createdAt = new Date().toISOString()
-      const deliveredAt = onlineUsers.has(participant.userId) ? createdAt : null
-      db.prepare('INSERT INTO messages (id, conversation_id, sender_id, content, created_at, delivered_at) VALUES (?, ?, ?, ?, ?, ?)').run(id, conversationId, userId, content, createdAt, deliveredAt)
-      const message = { id, conversationId, senderId: userId, content, createdAt, deliveredAt, readAt: null }
-      io.to(`user:${userId}`).to(`user:${participant.userId}`).emit('message:new', message)
-      if (deliveredAt) io.to(`user:${userId}`).emit('message:status', { conversationId, messageId: id, status: 'delivered', at: deliveredAt })
-      acknowledge({ message })
+    // Every event goes through here. The payload and the reply function both come
+    // from the browser, so neither can be trusted, and an error in one event must
+    // never stop the whole server.
+    const on = (event, handler) => socket.on(event, (payload, acknowledge) => {
+      const reply = typeof acknowledge === 'function' ? acknowledge : () => {}
+      try {
+        handler(payload !== null && typeof payload === 'object' ? payload : {}, reply)
+      } catch (error) {
+        console.error(`[NovaChat] ${event} failed:`, error)
+        reply({ error: 'Something went wrong. Please try again.' })
+      }
     })
 
-    socket.on('message:read', payload => {
-      const conversationId = typeof payload?.conversationId === 'string' ? payload.conversationId : ''
-      if (!conversationId || !isConversationMember(conversationId, userId)) return
-      const readAt = new Date().toISOString()
-      db.prepare('UPDATE messages SET read_at = ?, delivered_at = COALESCE(delivered_at, ?) WHERE conversation_id = ? AND sender_id != ? AND read_at IS NULL').run(readAt, readAt, conversationId, userId)
-      const senderIds = db.prepare('SELECT DISTINCT sender_id AS userId FROM messages WHERE conversation_id = ? AND sender_id != ?').all(conversationId, userId)
-      for (const sender of senderIds) io.to(`user:${sender.userId}`).emit('message:status', { conversationId, status: 'read', at: readAt })
+    on('message:send', (payload, reply) => {
+      const conversationId = typeof payload.conversationId === 'string' ? payload.conversationId : ''
+      const content = typeof payload.content === 'string' ? payload.content.trim() : ''
+      if (!conversationId || !content || content.length > 4000) return reply({ error: 'Message must contain 1–4000 characters.' })
+      if (hasNullCharacter(content)) return reply({ error: 'The message contains a character that is not allowed.' })
+      if (!isConversationMember(conversationId, userId)) return reply({ error: 'Conversation not found.' })
+      if (!maySendMessage(userId)) return reply({ error: 'You are sending messages too quickly. Wait a few seconds.' })
+      const peerId = findPeerId(conversationId, userId)
+      if (!peerId) return reply({ error: 'Conversation recipient not found.' })
+      const message = createMessage({ conversationId, senderId: userId, content, delivered: onlineUsers.has(peerId) })
+      io.to(`user:${userId}`).to(`user:${peerId}`).emit('message:new', message)
+      reply({ message })
     })
 
-    socket.on('typing:set', payload => {
-      const conversationId = typeof payload?.conversationId === 'string' ? payload.conversationId : ''
-      if (!conversationId || !isConversationMember(conversationId, userId)) return
-      const recipient = db.prepare('SELECT user_id AS userId FROM conversation_participants WHERE conversation_id = ? AND user_id != ?').get(conversationId, userId)
-      if (recipient) io.to(`user:${recipient.userId}`).emit('typing:update', { conversationId, userId, typing: Boolean(payload.typing) })
+    on('message:read', payload => {
+      if (typeof payload.conversationId !== 'string' || !maySendSignal(userId)) return
+      if (isConversationMember(payload.conversationId, userId)) markRead(io, payload.conversationId, userId)
+    })
+
+    on('typing:set', payload => {
+      const { conversationId } = payload
+      if (typeof conversationId !== 'string' || !maySendSignal(userId) || !isConversationMember(conversationId, userId)) return
+      const peerId = findPeerId(conversationId, userId)
+      if (peerId) io.to(`user:${peerId}`).emit('typing:update', { conversationId, userId, typing: Boolean(payload.typing) })
     })
 
     socket.on('disconnect', () => {
       const sockets = onlineUsers.get(userId)
       sockets?.delete(socket.id)
-      if (sockets?.size === 0) {
-        onlineUsers.delete(userId)
-        io.emit('presence:update', { userId, online: false })
-      }
+      if (sockets?.size !== 0) return
+      onlineUsers.delete(userId)
+      try { announcePresence(userId, false) } catch (error) { console.error('[NovaChat] Presence update failed:', error) }
     })
+
+    // One user can have several tabs open, so keep a set of sockets for each user.
+    socket.join(`user:${userId}`)
+    const firstConnection = !onlineUsers.has(userId)
+    onlineUsers.set(userId, (onlineUsers.get(userId) ?? new Set()).add(socket.id))
+    try {
+      markWaitingDelivered(io, userId)
+      if (firstConnection) announcePresence(userId, true)
+    } catch (error) { console.error('[NovaChat] Connection setup failed:', error) }
   })
 }
