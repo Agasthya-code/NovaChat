@@ -34,10 +34,13 @@ Open the Vite URL, normally `http://localhost:5173` or `http://127.0.0.1:5173`. 
 
 ## Database
 
-- `users`: account profile fields, unique case-insensitive email and username, and bcrypt password hash.
+- `users`: account profile fields, bio, role, suspension time, unique case-insensitive email and username, bcrypt password hash, and a token version that ends old sessions when it changes.
 - `conversations`: one-to-one conversation rows with a unique, sorted participant pair key.
 - `conversation_participants`: conversation membership with foreign keys and a composite primary key.
 - `messages`: sender, content, creation time, delivery time, and read time. Conversation and timestamp indexes support history retrieval.
+- `reports`: reports about a user or a bug, with their status.
+
+An older database is upgraded when the server starts. A copy named `novachat.before-profiles.sqlite` is saved next to it first.
 
 SQLite foreign keys and WAL mode are enabled. User passwords are bcrypt-hashed and never returned by the API.
 
@@ -51,13 +54,39 @@ All private routes require `Authorization: Bearer <JWT>`.
 | POST | `/api/auth/register` | Register and sign in a new user |
 | POST | `/api/auth/login` | Sign in with email and password |
 | GET | `/api/auth/me` | Get the authenticated profile |
+| POST | `/api/auth/password` | Change the password; ends all other sessions and returns a new token |
+| PATCH | `/api/users/me` | Edit your name, username and bio |
+| GET | `/api/users/me/stats` | Your chats, sent, received and unread counts |
+| POST | `/api/reports` | Report a user (`kind: "user"`, `userId`, `reason`, `details`) or a bug (`kind: "bug"`, `details`) |
+| GET | `/api/reports/mine` | Reports you sent and their status |
 | GET | `/api/users/search?q=...` | Search other registered users by name or username |
 | GET | `/api/conversations` | List the user's conversations |
 | POST | `/api/conversations` | Create or retrieve a one-to-one conversation (`{ "userId": "..." }`) |
 | GET | `/api/conversations/:id/messages` | Load a page of history, oldest first, as `{ messages, hasMore }`. `before` is the id of the oldest message you have; `limit` is 1–100 (default 50) |
 | POST | `/api/conversations/:id/read` | Mark received messages as read |
 
-Socket.IO also requires the JWT in the handshake auth payload (`{ token }`). Client events are `message:send`, `message:read`, and `typing:set`; server events include `message:new`, `message:status`, `typing:update`, and `presence:update`. Conversation membership is checked before private message and typing events are accepted. `presence:update` goes only to people who share a chat with that user. A rejected session arrives as a `connect_error` with `data.code` set to `INVALID_SESSION`.
+Administrator routes answer 403 to everyone else:
+
+| Method | Endpoint | Purpose |
+| --- | --- | --- |
+| GET | `/api/admin/stats` | User counts and the number of open reports |
+| GET | `/api/admin/users?q=&status=suspended&page=` | List accounts |
+| POST | `/api/admin/users/:id/suspend`, `/restore` | Suspend or restore an account |
+| GET | `/api/admin/reports?status=&page=` | List reports |
+| PATCH | `/api/admin/reports/:id` | Set the status to `open`, `resolved` or `dismissed` |
+
+Socket.IO also requires the JWT in the handshake auth payload (`{ token }`). Client events are `message:send`, `message:read`, and `typing:set`; server events include `message:new`, `message:status`, `typing:update`, `user:updated`, and `presence:update`. Conversation membership is checked before private message and typing events are accepted. `presence:update` goes only to people who share a chat with that user. A rejected session arrives as a `connect_error` with `data.code` set to `INVALID_SESSION`.
+
+## Administrators
+
+Registration never creates an administrator. Register an account normally, then run this on the server:
+
+```powershell
+cd E:\NovaChat\server
+npm run make-admin your_username
+```
+
+`npm run remove-admin your_username` takes the role away. Administrators see accounts and reports. The admin routes never read messages or conversations. Whoever runs the server can still open the database file itself, because messages are not end-to-end encrypted.
 
 ## Limits
 
@@ -65,6 +94,8 @@ Socket.IO also requires the JWT in the handshake auth payload (`{ token }`). Cli
 | --- | --- |
 | Failed sign-ins | 10 per email and address, and 50 per address, every 15 minutes |
 | New accounts | 20 per address every hour |
+| Wrong current password | 10 per user every 15 minutes |
+| Reports | 10 per user every hour |
 | Messages | 10 per user every 10 seconds, up to 4000 characters each |
 
 Going over an HTTP limit returns 429. The counters are kept in memory, so they reset when the server restarts.
@@ -79,8 +110,8 @@ cd E:\NovaChat\server
 npm run selftest
 ```
 
-The self-test starts an isolated backend and Vite server with a temporary SQLite database, creates two accounts with generated test passwords, checks the health endpoint and local proxy/CORS, rejects a duplicate email, logs in, searches users, creates a conversation, exchanges messages over two authenticated sockets, checks a read receipt, and confirms persisted history after re-authentication. It also checks the `JWT_SECRET` start-up rule, 400 answers for bad input, malformed socket messages, access by a third user, private online status, delivery after a reconnect, older-message paging, and the limits above. It does not add test accounts to the normal application database.
+The self-test starts an isolated backend and Vite server with a temporary SQLite database, creates two accounts with generated test passwords, checks the health endpoint and local proxy/CORS, rejects a duplicate email, logs in, searches users, creates a conversation, exchanges messages over two authenticated sockets, checks a read receipt, and confirms persisted history after re-authentication. It also checks the `JWT_SECRET` start-up rule, 400 answers for bad input, malformed socket messages, access by a third user, private online status, delivery after a reconnect, older-message paging, the limits above, profiles, dashboard numbers, reports, administrator rules, suspension, password changes, and the database upgrade. It does not add test accounts to the normal application database.
 
 ## Current scope
 
-Registration, login, persistent sessions, user search, one-to-one conversations, message history, live delivery, online presence, typing status, delivery/read checks, and logout are connected to the backend. File/image attachments, voice/video calls, and notification preferences are not implemented, so the interface does not show buttons for them.
+Registration, login, persistent sessions, user search, one-to-one conversations, message history, live delivery, online presence, typing status, delivery/read checks, profiles, password change, a personal dashboard, reports, administration, and logout are connected to the backend. File/image attachments, voice/video calls, and notification preferences are not implemented, so the interface does not show buttons for them.

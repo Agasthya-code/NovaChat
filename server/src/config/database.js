@@ -2,6 +2,7 @@ import Database from 'better-sqlite3'
 import { mkdirSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { migrate } from './migrations.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const dbPath = process.env.DB_PATH ? resolve(here, '../../', process.env.DB_PATH) : resolve(here, '../../data/novachat.sqlite')
@@ -10,6 +11,7 @@ mkdirSync(dirname(dbPath), { recursive: true })
 export const db = new Database(dbPath)
 db.pragma('journal_mode = WAL')
 db.pragma('foreign_keys = ON')
+const upgrade = migrate(db, dbPath) // makes a backup first when there is data to protect
 db.exec(`
   CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY,
@@ -42,6 +44,7 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS messages_conversation_idx ON messages(conversation_id, created_at, id);
 `)
+upgrade?.()
 
 export function isConversationMember(conversationId, userId) {
   return Boolean(db.prepare('SELECT 1 FROM conversation_participants WHERE conversation_id = ? AND user_id = ?').get(conversationId, userId))

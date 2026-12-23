@@ -8,7 +8,7 @@ const router = Router()
 router.use(authenticate)
 
 router.get('/', (req, res) => {
-  const rows = db.prepare(`SELECT c.id, c.created_at AS createdAt, other.id AS userId, other.name, other.username, other.avatar,
+  const rows = db.prepare(`SELECT c.id, c.created_at AS createdAt, other.id AS userId, other.name, other.username, other.avatar, other.bio,
     m.id AS lastId, m.content AS lastMessage, m.created_at AS lastAt, m.sender_id AS lastSenderId,
     (SELECT COUNT(*) FROM messages unread WHERE unread.conversation_id = c.id AND unread.sender_id != ? AND unread.read_at IS NULL) AS unread
     FROM conversations c
@@ -18,16 +18,18 @@ router.get('/', (req, res) => {
     LEFT JOIN messages m ON m.id = (SELECT id FROM messages WHERE conversation_id = c.id ORDER BY created_at DESC, id DESC LIMIT 1)
     ORDER BY COALESCE(m.created_at, c.created_at) DESC`).all(req.userId, req.userId, req.userId)
   const online = req.app.get('onlineUsers')
-  res.json({ conversations: rows.map(({ id, createdAt, userId, name, username, avatar, lastId, lastMessage, lastAt, lastSenderId, unread }) => ({ id, createdAt, user: { id: userId, name, username, avatar, online: online.has(userId) }, lastMessage: lastId ? { id: lastId, content: lastMessage, createdAt: lastAt, senderId: lastSenderId } : null, unread })) })
+  res.json({ conversations: rows.map(({ id, createdAt, userId, name, username, avatar, bio, lastId, lastMessage, lastAt, lastSenderId, unread }) => ({ id, createdAt, user: { id: userId, name, username, avatar, bio, online: online.has(userId) }, lastMessage: lastId ? { id: lastId, content: lastMessage, createdAt: lastAt, senderId: lastSenderId } : null, unread })) })
 })
 
 router.post('/', (req, res) => {
   const otherUserId = typeof req.body.userId === 'string' ? req.body.userId : ''
   if (!otherUserId || otherUserId === req.userId) return res.status(400).json({ error: 'Choose another registered user.' })
-  if (!db.prepare('SELECT 1 FROM users WHERE id = ?').get(otherUserId)) return res.status(404).json({ error: 'User not found.' })
+  const other = db.prepare('SELECT suspended_at AS suspendedAt FROM users WHERE id = ?').get(otherUserId)
+  if (!other) return res.status(404).json({ error: 'User not found.' })
   const pairKey = [req.userId, otherUserId].sort().join(':')
   let conversation = db.prepare('SELECT id, created_at AS createdAt FROM conversations WHERE pair_key = ?').get(pairKey)
   if (!conversation) {
+    if (other.suspendedAt) return res.status(404).json({ error: 'User not found.' })
     const id = randomUUID()
     const create = db.transaction(() => {
       db.prepare('INSERT INTO conversations (id, pair_key) VALUES (?, ?)').run(id, pairKey)
@@ -38,7 +40,7 @@ router.post('/', (req, res) => {
     create()
     conversation = db.prepare('SELECT id, created_at AS createdAt FROM conversations WHERE id = ?').get(id)
   }
-  const user = db.prepare('SELECT id, name, username, avatar FROM users WHERE id = ?').get(otherUserId)
+  const user = db.prepare('SELECT id, name, username, avatar, bio FROM users WHERE id = ?').get(otherUserId)
   res.status(201).json({ conversation: { ...conversation, user: { ...user, online: req.app.get('onlineUsers').has(user.id) } } })
 })
 

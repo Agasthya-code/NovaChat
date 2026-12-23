@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
-import { unlinkSync } from 'node:fs'
+import { existsSync, unlinkSync } from 'node:fs'
 import { createServer as createNetServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -13,6 +13,8 @@ const here = dirname(fileURLToPath(import.meta.url))
 const suffix = randomUUID().slice(0, 8)
 const password = `T-${randomUUID()}-aA9!`
 const testDbPath = join(tmpdir(), `novachat-selftest-${suffix}.sqlite`)
+const oldDbPath = join(tmpdir(), `novachat-selftest-${suffix}-old.sqlite`)
+const oldBackupPath = oldDbPath.replace('.sqlite', '.before-profiles.sqlite')
 const clients = []
 const processes = []
 
@@ -234,6 +236,95 @@ try {
   const sessionError = await connect(clientUrl, 'bad-token').then(() => null, error => error)
   check(sessionError?.data?.code === 'INVALID_SESSION', 'A bad token was not reported as an invalid session')
 
+  // Profile: only your own, validated, and chat partners see the change live.
+  const patchMe = (token, body) => rawRequest(backendUrl, '/api/users/me', { method: 'PATCH', token, body: JSON.stringify(body) })
+  const profileSeenByA = waitFor(socketA, 'user:updated', person => person.id === b.user.id)
+  const edited = await patchMe(b.token, { name: 'Ben Edited', username: `userb2_${suffix}`, bio: 'Hello there', role: 'admin', id: a.user.id })
+  check(edited.status === 200 && edited.body.user.id === b.user.id && edited.body.user.bio === 'Hello there' && edited.body.user.avatar === 'BE', 'The profile was not saved')
+  check(edited.body.user.role === 'user', 'A user made themselves an administrator through the profile')
+  const update = await profileSeenByA
+  check(update.name === 'Ben Edited' && !('email' in update) && !('role' in update), 'The live profile update was wrong or showed private fields')
+  check((await patchMe(b.token, { name: 'Ben', username: `usera_${suffix}`, bio: '' })).status === 409, 'A taken username was accepted')
+  for (const body of [{}, { name: 'B', username: 'okay', bio: '' }, { name: 'Ben', username: 'not ok!', bio: '' }, { name: 'Ben', username: 'okay', bio: 'x'.repeat(201) }]) {
+    check((await patchMe(b.token, body)).status === 400, `A bad profile was accepted: ${JSON.stringify(body)}`)
+  }
+
+  // Dashboard numbers, compared with the messages themselves.
+  const { stats } = await request(backendUrl, '/api/users/me/stats', { token: a.token })
+  const count = (sql, ...values) => { const reader = new Database(testDbPath, { readonly: true }); try { return reader.prepare(sql).get(...values).n } finally { reader.close() } }
+  check(stats.chats === 2, `Expected 2 chats, got ${stats.chats}`)
+  check(stats.sent === count('SELECT COUNT(*) AS n FROM messages WHERE sender_id = ?', a.user.id), 'The sent count is wrong')
+  check(stats.received === 11 && stats.unread === 10, `Expected 11 received and 10 unread, got ${stats.received} and ${stats.unread}`)
+
+  // Reports.
+  const report = (token, body) => rawRequest(backendUrl, '/api/reports', { method: 'POST', token, body: JSON.stringify(body) })
+  const aboutC = { kind: 'user', userId: c.user.id, reason: 'spam', details: 'Sends too much' }
+  check((await report(a.token, aboutC)).status === 201 && (await report(a.token, aboutC)).status === 409, 'Reporting a user failed, or a repeat was accepted')
+  check((await report(b.token, { kind: 'bug', details: 'The button does nothing' })).status === 201, 'Reporting a bug failed')
+  for (const body of [{}, { kind: 'bug', details: 'short' }, { ...aboutC, reason: 'none' }, { ...aboutC, userId: a.user.id }]) check((await report(a.token, body)).status === 400, `A bad report was accepted: ${JSON.stringify(body)}`)
+  const mine = await request(backendUrl, '/api/reports/mine', { token: a.token })
+  check(mine.reports.length === 1 && mine.reports[0].status === 'open', 'My reports did not list exactly my own report')
+
+  // Admin rules. Registration cannot create an admin, the script can.
+  const boss = await request(clientUrl, '/api/auth/register', { method: 'POST', body: JSON.stringify({ name: 'Test Admin', username: `boss_${suffix}`, email: `boss-${suffix}@test.invalid`, password, role: 'admin' }) })
+  check(boss.user.role === 'user', 'Registration created an administrator')
+  const adminPaths = [['GET', '/stats'], ['GET', '/users'], ['GET', '/reports'], ['POST', `/users/${b.user.id}/suspend`], ['POST', `/users/${b.user.id}/restore`], ['PATCH', '/reports/any']]
+  for (const [method, path] of adminPaths) {
+    check((await rawRequest(backendUrl, `/api/admin${path}`, { method, token: boss.token })).status === 403, `A normal user reached ${method} /api/admin${path}`)
+    check((await rawRequest(backendUrl, `/api/admin${path}`, { method })).status === 401, `A signed-out visitor reached ${method} /api/admin${path}`)
+  }
+  const runScript = (role, username) => new Promise(done => spawn(process.execPath, ['src/scripts/setAdmin.js', role, username], { cwd: resolve(here, '..'), stdio: 'ignore', env: { ...process.env, DB_PATH: testDbPath } }).once('exit', done))
+  check(await runScript('admin', 'nobody_here') === 1 && await runScript('admin', `boss_${suffix}`) === 0, 'The admin script failed')
+  const admin = (path, options = {}) => request(backendUrl, `/api/admin${path}`, { token: boss.token, ...options })
+  const adminStats = (await admin('/stats')).stats
+  check(adminStats.total === 4 && adminStats.suspended === 0 && adminStats.openReports === 2 && adminStats.online === 3, `Wrong admin numbers: ${JSON.stringify(adminStats)}`)
+  const adminAnswers = JSON.stringify([adminStats, await admin('/users'), await admin('/reports')])
+  for (const secret of ['Hello from account A', 'burst 1', 'old 1', 'password', '@test.invalid', conversationId]) check(!adminAnswers.includes(secret), `An admin answer contained private data: ${secret}`)
+  check((await rawRequest(backendUrl, `/api/conversations/${conversationId}/messages`, { token: boss.token })).status === 404, 'An administrator could read a private chat')
+  const openReport = (await admin('/reports')).reports.find(item => item.kind === 'user')
+  await admin(`/reports/${openReport.id}`, { method: 'PATCH', body: JSON.stringify({ status: 'resolved' }) })
+  check((await request(backendUrl, '/api/reports/mine', { token: a.token })).reports[0].status === 'resolved', 'The reporter did not see the new status')
+
+  // Suspending signs a user out everywhere at once. Restoring lets them back in.
+  const closedAtC = new Promise(done => socketC.once('disconnect', done))
+  await admin(`/users/${c.user.id}/suspend`, { method: 'POST' })
+  await Promise.race([closedAtC, delay(3000).then(() => { throw new Error('The suspended user stayed connected') })])
+  check((await rawRequest(backendUrl, '/api/conversations', { token: c.token })).status === 401, 'A suspended user could still use the API')
+  check((await connect(clientUrl, c.token).then(() => null, error => error))?.data?.code === 'INVALID_SESSION', 'A suspended user could reconnect')
+  check((await request(backendUrl, `/api/users/search?q=userc_${suffix}`, { token: a.token })).users.length === 0, 'Search still showed a suspended user')
+  check((await rawRequest(backendUrl, `/api/admin/users/${boss.user.id}/suspend`, { method: 'POST', token: boss.token })).status === 400, 'An administrator could suspend themselves')
+  await admin(`/users/${c.user.id}/restore`, { method: 'POST' })
+  check((await rawRequest(backendUrl, '/api/conversations', { token: c.token })).status === 200, 'A restored user could not come back')
+  check(await runScript('user', `boss_${suffix}`) === 0 && (await rawRequest(backendUrl, '/api/admin/stats', { token: boss.token })).status === 403, 'Removing the admin role did not work at once')
+
+  // Changing the password ends every other session.
+  const changePassword = body => rawRequest(backendUrl, '/api/auth/password', { method: 'POST', token: a.token, body: JSON.stringify(body) })
+  const newPassword = `N-${randomUUID()}-bB8!`
+  check((await changePassword({ currentPassword: 'wrong-password', newPassword })).status === 400, 'A wrong current password was accepted')
+  check((await changePassword({ currentPassword: password, newPassword: 'short' })).status === 400, 'A short new password was accepted')
+  const closedAtA = new Promise(done => socketA.once('disconnect', done))
+  const changed = await changePassword({ currentPassword: password, newPassword })
+  check(changed.status === 200, 'The password was not changed')
+  await Promise.race([closedAtA, delay(3000).then(() => { throw new Error('An old connection survived the password change') })])
+  check((await rawRequest(backendUrl, '/api/auth/me', { token: a.token })).status === 401 && (await rawRequest(backendUrl, '/api/auth/me', { token: login.token })).status === 401, 'An old token survived the password change')
+  check((await rawRequest(backendUrl, '/api/auth/me', { token: changed.body.token })).status === 200, 'The new token does not work')
+  const signIn = secret => rawRequest(backendUrl, '/api/auth/login', { method: 'POST', body: JSON.stringify({ email: `usera-${suffix}@test.invalid`, password: secret }) })
+  check((await signIn(password)).status === 401 && (await signIn(newPassword)).status === 200, 'Login does not follow the new password')
+  await connect(clientUrl, changed.body.token) // keeps a socket open for the stop test below
+
+  // A database from before Phase 3 is upgraded with its data kept, and copied first.
+  const old = new Database(oldDbPath)
+  old.exec(`CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, username TEXT NOT NULL COLLATE NOCASE UNIQUE, email TEXT NOT NULL COLLATE NOCASE UNIQUE, password_hash TEXT NOT NULL, avatar TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT '2026-01-01T00:00:00.000Z')`)
+  old.prepare('INSERT INTO users (id, name, username, email, password_hash, avatar) VALUES (?, ?, ?, ?, ?, ?)').run('old-user', 'Old User', 'olduser', 'old@test.invalid', storedHash, 'OU')
+  old.close()
+  const oldPort = await freePort()
+  const oldServer = spawn(process.execPath, ['src/server.js'], { cwd: resolve(here, '..'), stdio: 'ignore', env: { ...process.env, PORT: String(oldPort), HOST: '127.0.0.1', DB_PATH: oldDbPath, JWT_SECRET: randomUUID() } })
+  processes.push(oldServer)
+  await waitForHttp(`http://127.0.0.1:${oldPort}/api/health`, oldServer, 'Server with an old database')
+  const oldLogin = await request(`http://127.0.0.1:${oldPort}`, '/api/auth/login', { method: 'POST', body: JSON.stringify({ email: 'old@test.invalid', password }) })
+  check(oldLogin.user.username === 'olduser' && oldLogin.user.bio === '' && oldLogin.user.role === 'user', 'The old account was not upgraded correctly')
+  check(existsSync(oldBackupPath), 'No copy of the old database was made')
+
   // Windows ends a process at once, so a clean stop can only be checked elsewhere.
   if (process.platform !== 'win32') {
     const stopped = new Promise(done => serverProcess.once('exit', done))
@@ -243,6 +334,7 @@ try {
 
   console.log('PASS: health, Vite proxy/CORS, registration, bcrypt, duplicate rejection, login, search, conversation creation, live two-way messaging, read receipts, and persisted history.')
   console.log('PASS: JWT_SECRET check, 400 for bad input, security headers, malformed messages, outsider access, private online status, delivery after reconnect, older messages, message and login limits, and invalid sessions.')
+  console.log('PASS: profiles, dashboard numbers, reports, admin rules and privacy, the admin script, suspend and restore, password change ending old sessions, and the database upgrade.')
 } catch (error) {
   console.error('FAIL:', error.message, error.cause?.message ?? '')
   process.exitCode = 1
@@ -253,5 +345,7 @@ try {
     if (child.exitCode !== null) resolveExit()
     else { const timeout = setTimeout(resolveExit, 2000); child.once('exit', () => { clearTimeout(timeout); resolveExit() }) }
   })))
-  for (const ending of ['', '-shm', '-wal']) { try { unlinkSync(`${testDbPath}${ending}`) } catch { /* temporary database file may not exist */ } }
+  for (const path of [testDbPath, oldDbPath, oldBackupPath]) {
+    for (const ending of ['', '-shm', '-wal']) { try { unlinkSync(`${path}${ending}`) } catch { /* temporary database file may not exist */ } }
+  }
 }

@@ -1,8 +1,8 @@
-import { X } from 'lucide-react'
+import { Flag, X } from 'lucide-react'
 import type { User } from '../services/types'
 import { Avatar } from './Avatar'
 
-export function ContactPanel({ user, onClose }: { user: User; onClose: () => void }) {
+export function ContactPanel({ user, onReport, onClose }: { user: User; onReport: () => void; onClose: () => void }) {
   return (
     <aside className="info-panel" aria-label="Contact details">
       <div className="info-heading">
@@ -17,7 +17,9 @@ export function ContactPanel({ user, onClose }: { user: User; onClose: () => voi
           <i className={user.online ? 'status-online' : 'status-offline'} />
           {user.online ? 'Online now' : 'Offline'}
         </div>
+        {user.bio && <p className="profile-bio">{user.bio}</p>}
       </div>
+      <button className="settings-link report-link" onClick={onReport}><Flag size={16} /> Report {user.name.split(' ')[0]}</button>
     </aside>
   )
 }

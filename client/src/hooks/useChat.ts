@@ -9,7 +9,7 @@ interface Options {
   user: User
   /** Shows a short pop-up. */
   notify: (text: string) => void
-  onInvalidSession: () => void
+  onInvalidSession: (message?: string) => void
 }
 
 interface StatusEvent { conversationId: string; status: 'delivered' | 'read'; at: string }
@@ -42,7 +42,7 @@ export function useChat({ token, user, notify, onInvalidSession }: Options) {
   /** Returns true when the error was an expired session, which signs the user out. */
   const handleInvalidSession = useCallback((reason: unknown) => {
     if (!isInvalidSession(reason)) return false
-    onInvalidSession()
+    onInvalidSession(errorText(reason, ''))
     return true
   }, [onInvalidSession])
 
@@ -121,7 +121,7 @@ export function useChat({ token, user, notify, onInvalidSession }: Options) {
     })
     socket.on('connect_error', (error: Error & { data?: { code?: string } }) => {
       setConnected(false)
-      if (error.data?.code === 'INVALID_SESSION') onInvalidSession()
+      if (error.data?.code === 'INVALID_SESSION') onInvalidSession(error.message)
     })
 
     socket.on('message:new', (incoming: Message) => {
@@ -143,6 +143,9 @@ export function useChat({ token, user, notify, onInvalidSession }: Options) {
     })
     socket.on('presence:update', ({ userId, online }: { userId: string; online: boolean }) => {
       setConversations(prev => prev.map(item => item.user.id === userId ? { ...item, user: { ...item.user, online } } : item))
+    })
+    socket.on('user:updated', (person: User) => {
+      setConversations(prev => prev.map(item => item.user.id === person.id ? { ...item, user: { ...item.user, ...person } } : item))
     })
     socket.on('typing:update', (event: TypingEvent) => {
       if (event.conversationId !== activeIdRef.current || event.userId === user.id) return

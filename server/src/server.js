@@ -6,11 +6,12 @@ import { fileURLToPath } from 'node:url'
 const here = dirname(fileURLToPath(import.meta.url))
 dotenv.config({ path: resolve(here, '../.env') })
 
-const [expressModule, corsModule, httpModule, socketModule, authModule, userModule, conversationModule, middlewareModule, messagingModule, databaseModule, errorsModule, helmetModule] = await Promise.all([
+const [expressModule, corsModule, httpModule, socketModule, authModule, userModule, conversationModule, middlewareModule, messagingModule, databaseModule, errorsModule, helmetModule, reportModule, adminModule] = await Promise.all([
   import('express'), import('cors'), import('node:http'), import('socket.io'),
   import('./routes/auth.js'), import('./routes/users.js'), import('./routes/conversations.js'),
   import('./middleware/auth.js'), import('./sockets/messaging.js'), import('./config/database.js'),
   import('./middleware/errors.js'), import('helmet'),
+  import('./routes/reports.js'), import('./routes/admin.js'),
 ])
 
 const express = expressModule.default
@@ -45,6 +46,8 @@ app.get('/api/health', (_req, res) => res.json({ status: 'ok', service: 'novacha
 app.use('/api/auth', authModule.default)
 app.use('/api/users', userModule.default)
 app.use('/api/conversations', conversationModule.default)
+app.use('/api/reports', reportModule.default)
+app.use('/api/admin', adminModule.default)
 app.use(errorsModule.handleErrors)
 io.use(middlewareModule.authenticateSocket)
 messagingModule.installMessaging(io, onlineUsers)

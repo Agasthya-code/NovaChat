@@ -29,3 +29,22 @@ export const registerLimiter = rateLimit({
   limit: 20,
   message: { error: 'Too many new accounts from this network. Try again in an hour.' },
 })
+
+/** Slows someone who finds an open session and tries to guess its password. Runs after authenticate. */
+export const passwordLimiter = rateLimit({
+  ...shared,
+  windowMs: 15 * MINUTE,
+  limit: 10,
+  skipSuccessfulRequests: true,
+  keyGenerator: req => req.userId,
+  message: { error: 'Too many wrong passwords. Try again in 15 minutes.' },
+})
+
+export const reportLimiter = rateLimit({
+  ...shared,
+  windowMs: 60 * MINUTE,
+  limit: 10,
+  skipFailedRequests: true,
+  keyGenerator: req => req.userId,
+  message: { error: 'You have sent many reports. Try again in an hour.' },
+})

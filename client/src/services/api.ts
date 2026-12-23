@@ -15,6 +15,9 @@ export const isInvalidSession = (reason: unknown) => reason instanceof ApiError 
 
 export const errorText = (reason: unknown, fallback: string) => reason instanceof Error && reason.message ? reason.message : fallback
 
+/** The `api` function with the current token filled in. */
+export type Request = <T>(path: string, options?: RequestInit) => Promise<T>
+
 export async function api<T>(path: string, token?: string, options: RequestInit = {}): Promise<T> {
   let response: Response
   try {

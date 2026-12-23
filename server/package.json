@@ -6,7 +6,9 @@
   "scripts": {
     "dev": "node --watch src/server.js",
     "start": "node src/server.js",
-    "selftest": "node src/selftest.js"
+    "selftest": "node src/selftest.js",
+    "make-admin": "node src/scripts/setAdmin.js admin",
+    "remove-admin": "node src/scripts/setAdmin.js user"
   },
   "dependencies": {
     "bcryptjs": "^3.0.2",

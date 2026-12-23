@@ -1,14 +1,17 @@
 import { useCallback, useEffect, useMemo, useState, type KeyboardEvent } from 'react'
-import { ArrowLeft, ChevronLeft, ChevronRight, Info, LogOut, Moon, PanelRightClose, Plus, Search, Send, Smile, Sparkles, Sun, X } from 'lucide-react'
+import { ArrowLeft, ChevronLeft, ChevronRight, Info, LogOut, Moon, PanelRightClose, Plus, Search, Send, ShieldCheck, Smile, Sparkles, Sun, X } from 'lucide-react'
 import { useChat } from '../hooks/useChat'
 import { formatTime } from '../lib/format'
 import type { Theme } from '../lib/theme'
-import { api, errorText, isInvalidSession } from '../services/api'
-import type { SearchResponseUser, User } from '../services/types'
+import { api, errorText, isInvalidSession, type Request } from '../services/api'
+import type { AuthResponse, SearchResponseUser, User } from '../services/types'
+import { AccountDialog } from './AccountDialog'
+import { AdminDialog } from './AdminDialog'
 import { Avatar } from './Avatar'
 import { ContactPanel } from './ContactPanel'
 import { MessageFeed } from './MessageFeed'
 import { NewMessageDialog } from './NewMessageDialog'
+import { ReportDialog } from './ReportDialog'
 
 const shortcutLabel = /Mac|iPhone|iPad/.test(navigator.userAgent) ? '⌘ K' : 'Ctrl K'
 
@@ -18,12 +21,14 @@ interface Props {
   theme: Theme
   toggleTheme: () => void
   notify: (text: string) => void
+  onUserChange: (user: User) => void
+  onNewSession: (data: AuthResponse) => void
   onLogout: () => void
-  onInvalidSession: () => void
+  onInvalidSession: (message?: string) => void
 }
 
 /** The signed-in screen. It is removed on logout, which also clears all chat data from memory. */
-export function ChatApp({ token, user, theme, toggleTheme, notify, onLogout, onInvalidSession }: Props) {
+export function ChatApp({ token, user, theme, toggleTheme, notify, onUserChange, onNewSession, onLogout, onInvalidSession }: Props) {
   const {
     conversations, active, messages, status, hasOlder, loadingOlder, typing, connected, draft,
     setDraft, send, loadOlder, openConversation, startConversation, closeConversation,
@@ -34,12 +39,21 @@ export function ChatApp({ token, user, theme, toggleTheme, notify, onLogout, onI
   const [infoOpen, setInfoOpen] = useState(() => window.matchMedia('(min-width: 1051px)').matches)
   const [collapsed, setCollapsed] = useState(false)
   const [emojiOpen, setEmojiOpen] = useState(false)
-  const [newChatOpen, setNewChatOpen] = useState(false)
+  const [dialog, setDialog] = useState<'new-message' | 'account' | 'admin' | 'report-bug' | 'report-user' | null>(null)
+  const closeDialog = () => setDialog(null)
   const [newQuery, setNewQuery] = useState('')
   const [newPeople, setNewPeople] = useState<SearchResponseUser[]>([])
   const filteredConversations = useMemo(() => conversations.filter(conversation => `${conversation.user.name} ${conversation.user.username} ${conversation.lastMessage?.content ?? ''}`.toLowerCase().includes(query.toLowerCase())), [conversations, query])
 
-  const openNewMessage = useCallback(() => { setNewQuery(''); setNewPeople([]); setNewChatOpen(true) }, [])
+  const openNewMessage = useCallback(() => { setNewQuery(''); setNewPeople([]); setDialog('new-message') }, [])
+
+  const request: Request = useCallback(async <T,>(path: string, options?: RequestInit) => {
+    try { return await api<T>(path, token, options) }
+    catch (reason) {
+      if (isInvalidSession(reason)) onInvalidSession(errorText(reason, ''))
+      throw reason
+    }
+  }, [token, onInvalidSession])
 
   // Ctrl+K (or Cmd+K on a Mac) opens "New message" from anywhere in the app.
   useEffect(() => {
@@ -60,22 +74,20 @@ export function ChatApp({ token, user, theme, toggleTheme, notify, onLogout, onI
     const timer = window.setTimeout(async () => {
       if (text.length < 2) return setResults([])
       try {
-        const result = await api<{ users: SearchResponseUser[] }>(`/users/search?q=${encodeURIComponent(text)}`, token)
+        const result = await request<{ users: SearchResponseUser[] }>(`/users/search?q=${encodeURIComponent(text)}`)
         if (!cancelled) setResults(result.users)
       } catch (reason) {
-        if (cancelled) return
-        if (isInvalidSession(reason)) onInvalidSession()
-        else notify(errorText(reason, 'User search failed.'))
+        if (!cancelled && !isInvalidSession(reason)) notify(errorText(reason, 'User search failed.'))
       }
     }, 250)
     return () => { cancelled = true; window.clearTimeout(timer) }
-  }, [token, notify, onInvalidSession])
+  }, [request, notify])
 
   useEffect(() => searchUsers(query, setPeople), [query, searchUsers])
   useEffect(() => searchUsers(newQuery, setNewPeople), [newQuery, searchUsers])
 
   const choosePerson = async (person: SearchResponseUser) => {
-    if (await startConversation(person.id)) { setNewChatOpen(false); setQuery('') }
+    if (await startConversation(person.id)) { closeDialog(); setQuery('') }
   }
 
   const onComposerKey = (event: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -135,8 +147,12 @@ export function ChatApp({ token, user, theme, toggleTheme, notify, onLogout, onI
         <button className="settings-link" onClick={toggleTheme} aria-label={light ? 'Switch to dark theme' : 'Switch to light theme'}>
           {light ? <Moon size={17} /> : <Sun size={17} />}{!collapsed && (light ? 'Dark appearance' : 'Light appearance')}
         </button>
+        {user.role === 'admin' && <button className="settings-link" onClick={() => setDialog('admin')} aria-label="Admin"><ShieldCheck size={17} />{!collapsed && 'Admin'}</button>}
         <div className="user-card">
-          {!collapsed && <><Avatar user={{ ...user, online: true }} /><div className="user-copy"><b>{user.name}</b><span>@{user.username}</span></div></>}
+          <button className="user-button" onClick={() => setDialog('account')} title="Your account" aria-label="Your account">
+            <Avatar user={{ ...user, online: true }} />
+            {!collapsed && <span className="user-copy"><b>{user.name}</b><span>@{user.username}</span></span>}
+          </button>
           <button className="icon-button" title="Log out" aria-label="Log out" onClick={onLogout}><LogOut size={17} /></button>
         </div>
       </div>
@@ -174,8 +190,12 @@ export function ChatApp({ token, user, theme, toggleTheme, notify, onLogout, onI
       </div>}
     </section>
 
-    {active && infoOpen && <ContactPanel user={active.user} onClose={() => setInfoOpen(false)} />}
+    {active && infoOpen && <ContactPanel user={active.user} onReport={() => setDialog('report-user')} onClose={() => setInfoOpen(false)} />}
     {!connected && <div className="connection-notice" role="status">Reconnecting to NovaChat…</div>}
-    {newChatOpen && <NewMessageDialog query={newQuery} people={newPeople} onQueryChange={setNewQuery} onSelect={person => void choosePerson(person)} onClose={() => setNewChatOpen(false)} />}
+    {dialog === 'new-message' && <NewMessageDialog query={newQuery} people={newPeople} onQueryChange={setNewQuery} onSelect={person => void choosePerson(person)} onClose={closeDialog} />}
+    {dialog === 'account' && <AccountDialog user={user} request={request} notify={notify} onUserChange={onUserChange} onNewSession={onNewSession} onReportBug={() => setDialog('report-bug')} onClose={closeDialog} />}
+    {dialog === 'admin' && <AdminDialog request={request} notify={notify} onClose={closeDialog} />}
+    {dialog === 'report-bug' && <ReportDialog request={request} onSent={() => { notify('Thank you. Your report was sent.'); setDialog('account') }} onClose={closeDialog} />}
+    {dialog === 'report-user' && active && <ReportDialog person={active.user} request={request} onSent={() => { notify('Thank you. Your report was sent.'); closeDialog() }} onClose={closeDialog} />}
   </main>
 }
