@@ -44,6 +44,10 @@ MongoDB collections, described in `server\src\models`:
 - `conversations`: one document for each pair of people, with its status (`pending`, `accepted` or `closed`) and how far each person has received and read.
 - `messages`: only messages that still wait for someone.
 - `reports`: reports about a user or a bug, with their status.
+- `reportevidences`: the messages that a reporter allowed Nova Sentinel to see. MongoDB deletes them after 90 days.
+- `usages`: for each person and day, the seconds in the app and the number of messages sent. Deleted after 90 days.
+- `errorgroups`: one entry for each bug, with a count. Deleted 90 days after it last happened.
+- `sitesettings` and `adminactions`: the website's settings, and the log of everything done in Nova Sentinel.
 
 ### Where messages are kept
 
@@ -74,7 +78,10 @@ All private routes require `Authorization: Bearer <JWT>`.
 | GET | `/api/auth/me` | Get the authenticated profile |
 | POST | `/api/auth/password` | Change the password; ends all other sessions and returns a new token |
 | PATCH | `/api/users/me` | Edit your name, username and bio |
-| POST | `/api/reports` | Report a user (`kind: "user"`, `userId`, `reason`, `details`) or a bug (`kind: "bug"`, `details`) |
+| PUT, DELETE | `/api/users/me/location` | Share your approximate area (rounded to one decimal), or delete it |
+| GET | `/api/site` | Public: whether sign-ups are open, whether NovaChat is paused, and the announcement |
+| POST | `/api/errors` | Public: an error in the app. Text that could be private is removed |
+| POST | `/api/reports` | Report a user (`kind: "user"`, `userId`, `reason`, `details`, and up to 50 `messages` that the reporter allows to be seen) or a bug (`kind: "bug"`, `details`) |
 | GET | `/api/reports/mine` | Reports you sent and their status |
 | GET | `/api/users/search?q=...` | Search other registered users by name or username |
 | GET | `/api/conversations` | List your chats and chat requests |
@@ -85,28 +92,49 @@ All private routes require `Authorization: Bearer <JWT>`.
 
 After someone declines a request or ends a chat, only that person can send the next request.
 
-Administrator routes answer 403 to everyone else:
+These routes answer 403 to everyone but the owner. All except `unlock` also need the header `x-admin-token`, and answer 423 without a valid one:
 
 | Method | Endpoint | Purpose |
 | --- | --- | --- |
-| GET | `/api/admin/stats` | User counts and the number of open reports |
+| POST | `/api/admin/unlock` | Check the owner's password again and return an admin token for 30 minutes |
+| GET | `/api/admin/overview?days=14` | Numbers, charts (14 or 30 days), shared areas, database size |
 | GET | `/api/admin/users?q=&status=suspended&page=` | List accounts |
-| POST | `/api/admin/users/:id/suspend`, `/restore` | Suspend or restore an account |
+| GET, PATCH, DELETE | `/api/admin/users/:id` | See, edit or delete an account. Deleting needs its `username` in the body |
+| POST | `/api/admin/users/:id/suspend`, `/restore`, `/sign-out`, `/temporary-password` | Manage access to an account |
 | GET | `/api/admin/reports?status=&page=` | List reports |
 | PATCH | `/api/admin/reports/:id` | Set the status to `open`, `resolved` or `dismissed` |
+| GET, PATCH | `/api/admin/errors`, `/api/admin/errors/:id` | List errors, or set one to `open` or `fixed` |
+| PATCH | `/api/admin/settings` | Change `signupsOpen`, `paused` or `announcement` |
+| GET | `/api/admin/activity?page=` | The log of owner actions |
 
-Socket.IO also requires the JWT in the handshake auth payload (`{ token }`). Client events are `message:send` (with an id made on the device), `message:received`, `message:read`, and `typing:set`; server events include `message:new`, `message:status`, `conversations:changed`, `typing:update`, `user:updated`, and `presence:update`. Conversation membership is checked before private message and typing events are accepted. `presence:update` goes only to people with an accepted chat with that user. A rejected session arrives as a `connect_error` with `data.code` set to `INVALID_SESSION`.
+Socket.IO also requires the JWT in the handshake auth payload (`{ token }`). Client events are `message:send` (with an id made on the device), `message:received`, `message:read`, `app:active` (sent once a minute while the app is visible), and `typing:set`; server events include `site:changed`, `message:new`, `message:status`, `conversations:changed`, `typing:update`, `user:updated`, and `presence:update`. Conversation membership is checked before private message and typing events are accepted. `presence:update` goes only to people with an accepted chat with that user. A rejected session arrives as a `connect_error` with `data.code` set to `INVALID_SESSION`.
 
-## Administrators
+## Nova Sentinel, the owner's portal
 
-Registration never creates an administrator. Register an account normally, then run this on the server:
+Nova Sentinel is a separate website for the owner of NovaChat. It is built from the same `client` folder, but the chat website contains none of its code. There is exactly one owner: the database refuses a second one, and registration never creates one. Register an account normally, then run this:
 
 ```powershell
 cd E:\NovaChat\server
-npm run make-admin your_username
+npm run make-owner your_username
 ```
 
-`npm run remove-admin your_username` takes the role away. Administrators see accounts and reports. The admin routes never read messages or conversations. Whoever runs the server can still read messages that wait in the database, because messages are not end-to-end encrypted.
+To open it on your computer, keep the server running and use another window. Then open http://localhost:5180.
+
+```powershell
+cd E:\NovaChat\client
+npm run dev:admin
+```
+
+Sign in with the email and password of the owner account. The server checks on every request that you are the owner and that you typed the password in the last 30 minutes.
+
+- **Overview:** users, time in the app, messages sent, and shared areas.
+- **Users:** details, suspend, sign out, edit, temporary password, delete.
+- **Reports:** who was reported, why, and the chat if the reporter allowed it. "Confirmed" means the server can prove that the message was sent exactly like that.
+- **Errors:** each bug once, with a count. "Copy for Claude" copies what is needed to find it.
+- **Site settings:** new accounts, announcement, pause.
+- **Activity log:** everything done in the portal.
+
+The portal never shows a chat that nobody reported. Whoever runs the server can still read messages that wait in the database, because messages are not end-to-end encrypted. If you change what is collected, change `client\src\components\PrivacyNote.tsx` too. The name is in `client\src\lib\brand.ts`.
 
 If someone forgets their password, `npm run reset-password their_username` prints a temporary one and signs them out everywhere.
 
@@ -123,6 +151,7 @@ The website runs on Vercel, the server on Render and the database on MongoDB Atl
 | Render | `JWT_SECRET` | Render creates it. Secret. |
 | Render | `CLIENT_IP_HEADER` | Set by `render.yaml`. Tells the sign-in limits where to find the visitor's address. Leave it out everywhere else. |
 | Vercel | `VITE_API_URL` | The server, such as `https://novachat-api.onrender.com/api`. Not secret: it is part of the website. |
+| Vercel, second project | `VITE_API_URL` and `VITE_SITE` | The same server, and `admin`. This project is Nova Sentinel. Add its address to `CLIENT_ORIGIN` too. |
 
 - After a change on Vercel, redeploy. The address is built into the website.
 - The security policy in `client/vercel.json` lets the website connect only to `onrender.com`. If you give the server its own domain, change `connect-src` there.
@@ -135,7 +164,7 @@ To run a script against the online database, use a new PowerShell window. `Read-
 cd E:\NovaChat\server
 $env:MONGODB_URI = Read-Host "Paste the Atlas address"
 npm run import-sqlite
-npm run make-admin your_username
+npm run make-owner your_username
 ```
 
 Close that window afterwards. In it, every script and `npm run dev` would use the online database.
@@ -148,6 +177,7 @@ Close that window afterwards. In it, every script and `npm run dev` would use th
 | New accounts | 20 per address every hour |
 | Wrong current password | 10 per user every 15 minutes |
 | Reports | 10 per user every hour |
+| Error reports from the app | 30 per address every hour |
 | Chat requests | 30 per user every hour |
 | Messages waiting for one person | 500 per chat |
 | Messages | 10 per user every 10 seconds, up to 4000 characters each |
@@ -164,8 +194,8 @@ cd E:\NovaChat\server
 npm run selftest
 ```
 
-The self-test uses its own temporary MongoDB, API server and Vite server, and never touches your data. It covers the start-up rules, accounts, search, chat requests, live messaging, ticks, deletion after delivery, waiting messages, declined and ended chats, bad input, access by other users, the limits above, profiles, reports, administrator rules, suspension, password changes, the SQLite import, and the production settings. It does not open a browser, so it does not test saving chats on the device.
+The self-test uses its own temporary MongoDB, API server and Vite server, and never touches your data. It covers the start-up rules, accounts, search, chat requests, live messaging, ticks, deletion after delivery, waiting messages, declined and ended chats, bad input, access by other users, the limits above, profiles, reports, every owner route with and without permission, attached messages and their proof, usage numbers, locations, error reports, site settings, password changes, the SQLite import, and the production settings. It does not open a browser, so it does not test saving chats on the device.
 
 ## Current scope
 
-Registration, login, persistent sessions, user search, chat requests, one-to-one conversations, chats saved on the device, live delivery, online presence, typing status, delivery/read checks, profiles, password change, a personal dashboard, reports, administration, and logout are connected to the backend. Password reset by email, file/image attachments, voice/video calls, and notification preferences are not implemented, so the interface does not show buttons for them.
+Registration, login, persistent sessions, user search, chat requests, one-to-one conversations, chats saved on the device, live delivery, online presence, typing status, delivery/read checks, profiles, password change, a personal dashboard, reports, the owner's portal, and logout are connected to the backend. Password reset by email, file/image attachments, voice/video calls, and notification preferences are not implemented, so the interface does not show buttons for them.

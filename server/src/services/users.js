@@ -1,4 +1,5 @@
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
+import bcrypt from 'bcryptjs'
 import { isDuplicate } from '../config/database.js'
 import { User } from '../models/User.js'
 
@@ -14,10 +15,22 @@ export async function findSession(id) {
   return user && { id: user._id, role: user.role, suspendedAt: user.suspendedAt, tokenVersion: user.tokenVersion }
 }
 
+export async function findPublicProfile(id) {
+  const user = await User.findById(id, PUBLIC_FIELDS).lean()
+  return user && publicUser(user)
+}
+
 /** The account as its owner sees it. Never includes the password hash. */
 export async function findOwnProfile(id) {
-  const user = await User.findById(id, `${PUBLIC_FIELDS} email role createdAt`).lean()
-  return user && { ...publicUser(user), email: user.email, role: user.role, createdAt: user.createdAt }
+  const user = await User.findById(id, `${PUBLIC_FIELDS} email role createdAt location`).lean()
+  return user && { ...publicUser(user), email: user.email, role: user.role, createdAt: user.createdAt, sharesLocation: Boolean(user.location) }
+}
+
+/** One decimal is about 11 km. The app rounds too, but an exact place must not get in by mistake. */
+const roundPlace = value => Math.round(value * 10) / 10
+
+export async function setLocation(id, place) {
+  await User.updateOne({ _id: id }, { location: place && { latitude: roundPlace(place.latitude), longitude: roundPlace(place.longitude), updatedAt: new Date() } })
 }
 
 export async function findCredentials(field, value) {
@@ -57,6 +70,18 @@ export async function updateProfile(id, { name, username, bio }) {
 /** Also ends every existing session, by raising the token version. */
 export async function changePassword(id, passwordHash) {
   await User.updateOne({ _id: id }, { $set: { passwordHash }, $inc: { tokenVersion: 1 } })
+}
+
+/** Signs an account out everywhere. The password stays the same. */
+export async function endSessions(id) {
+  await User.updateOne({ _id: id }, { $inc: { tokenVersion: 1 } })
+}
+
+/** For someone who forgot their password. Returns the new one, which is stored nowhere in readable form. */
+export async function setTemporaryPassword(id) {
+  const temporary = randomBytes(9).toString('base64url')
+  await changePassword(id, await bcrypt.hash(temporary, 12))
+  return temporary
 }
 
 /** Matches text anywhere in a field, ignoring case. Special characters are escaped, so they are plain text. */

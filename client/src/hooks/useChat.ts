@@ -3,7 +3,7 @@ import { io, type Socket } from 'socket.io-client'
 import { createDeviceStore, readKeepMode, writeKeepMode, type KeepMode } from '../lib/deviceStore'
 import { addMessages, newId, type MessagesByChat } from '../lib/messages'
 import { api, ApiError, errorText, isInvalidSession, socketBase } from '../services/api'
-import type { ChatStats, Conversation, Message, MessagePage, ServerConversation, User } from '../services/types'
+import type { ChatStats, Conversation, Message, MessagePage, ServerConversation, SiteSettings, User } from '../services/types'
 import { useLatestState } from './useLatestState'
 
 interface Options {
@@ -12,6 +12,7 @@ interface Options {
   /** Shows a short pop-up. */
   notify: (text: string) => void
   onInvalidSession: (message?: string) => void
+  onSiteChange: (site: SiteSettings) => void
 }
 
 interface StatusEvent { conversationId: string; userId: string; deliveredUpTo?: string; readUpTo?: string }
@@ -25,7 +26,7 @@ const newestFirst = (a: Conversation, b: Conversation) => lastActivity(b).locale
 const later = (a: string, b?: string) => b && b > a ? b : a
 
 /** Everything about chats that is not layout: loading, saving on this device, live updates, drafts and sending. */
-export function useChat({ token, user, notify, onInvalidSession }: Options) {
+export function useChat({ token, user, notify, onInvalidSession, onSiteChange }: Options) {
   const [chats, updateChats, latestChats] = useLatestState<ServerConversation[]>([])
   const [messagesByChat, updateMessages, latestMessages] = useLatestState<MessagesByChat>({})
   const [loaded, setLoaded] = useState(false)
@@ -137,7 +138,9 @@ export function useChat({ token, user, notify, onInvalidSession }: Options) {
     })
     socket.on('connect_error', (error: Error & { data?: { code?: string } }) => {
       setConnected(false)
-      if (error.data?.code === 'INVALID_SESSION') onInvalidSession(error.message)
+      if (error.data?.code === 'INVALID_SESSION') return onInvalidSession(error.message)
+      // Socket.IO retries a lost connection by itself, but not one that the server refused (for example while NovaChat is paused).
+      if (!socket.active) window.setTimeout(() => { if (socketRef.current === socket) socket.connect() }, 5000)
     })
 
     socket.on('message:new', async (incoming: Message) => {
@@ -151,6 +154,7 @@ export function useChat({ token, user, notify, onInvalidSession }: Options) {
         : userId === user.id ? { ...item, readUpTo: later(item.readUpTo, readUpTo) }
           : { ...item, peerDeliveredUpTo: later(item.peerDeliveredUpTo, deliveredUpTo), peerReadUpTo: later(item.peerReadUpTo, readUpTo) }))
     })
+    socket.on('site:changed', onSiteChange)
     socket.on('conversations:changed', () => void refreshConversations())
     socket.on('presence:update', ({ userId, online }: { userId: string; online: boolean }) => {
       updateChats(all => all.map(item => item.user.id === userId ? { ...item, user: { ...item.user, online } } : item))
@@ -166,7 +170,23 @@ export function useChat({ token, user, notify, onInvalidSession }: Options) {
       if (event.typing) peerTypingTimer.current = window.setTimeout(() => setTyping(false), 5000)
     })
     return () => { socketRef.current = null; socket.disconnect() }
-  }, [token, user.id, catchUp, receive, confirm, refreshConversations, onInvalidSession, latestChats, updateChats])
+  }, [token, user.id, catchUp, receive, confirm, refreshConversations, onInvalidSession, onSiteChange, latestChats, updateChats])
+
+  // Tells the server about once a minute that someone is looking at the app, and how much chat history
+  // is saved here. The server measures the time itself. The privacy note describes this.
+  useEffect(() => {
+    if (!connected) return
+    const report = () => {
+      if (document.visibilityState !== 'visible') return
+      const saved = readKeepMode(user.id) === 'save' ? Object.values(latestMessages.current).flat() : []
+      const encoder = new TextEncoder()
+      socketRef.current?.emit('app:active', { chatMessages: saved.length, chatBytes: saved.reduce((sum, item) => sum + encoder.encode(JSON.stringify(item)).length, 0) })
+    }
+    report()
+    const timer = window.setInterval(report, 60_000)
+    document.addEventListener('visibilitychange', report)
+    return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', report) }
+  }, [connected, user.id, latestMessages])
 
   // Messages that arrived while the window was in the background count as read once the person returns.
   useEffect(() => {
@@ -315,7 +335,7 @@ export function useChat({ token, user, notify, onInvalidSession }: Options) {
     conversations: visible,
     requests: conversations.filter(item => item.status === 'pending'),
     active: visible.find(item => item.id === activeId) ?? null,
-    messages: activeMessages.slice(firstShown), loading: !loaded, hasOlder: firstShown > 0,
+    messages: activeMessages.slice(firstShown), allActiveMessages: activeMessages, loading: !loaded, hasOlder: firstShown > 0,
     typing, connected, draft, stats, keepMode,
     setDraft, send, loadOlder, openConversation, contact, acceptRequest, closeChat, setKeepMode, clearMessages,
   }

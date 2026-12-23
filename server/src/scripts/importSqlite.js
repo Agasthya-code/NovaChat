@@ -38,7 +38,7 @@ await withDatabase(async () => {
     // Someone may have registered again in the new database before this import.
     if (await User.exists({ _id: { $ne: row.id }, $or: [{ username }, { email }] })) { skipped.push(username); continue }
     if (await addNew(User, {
-      _id: row.id, name: row.name, username, email, passwordHash: row.password_hash, avatar: row.avatar, bio: row.bio ?? '', role: row.role ?? 'user',
+      _id: row.id, name: row.name, username, email, passwordHash: row.password_hash, avatar: row.avatar, bio: row.bio ?? '', role: 'user',
       suspendedAt: row.suspended_at ? new Date(row.suspended_at) : null, tokenVersion: row.token_version ?? 0, createdAt: new Date(row.created_at),
     })) added.accounts++
   }

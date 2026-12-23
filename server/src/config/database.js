@@ -1,7 +1,12 @@
 import mongoose from 'mongoose'
+import { AdminAction } from '../models/AdminAction.js'
 import { Conversation } from '../models/Conversation.js'
+import { ErrorGroup } from '../models/ErrorGroup.js'
 import { Message } from '../models/Message.js'
 import { Report } from '../models/Report.js'
+import { ReportEvidence } from '../models/ReportEvidence.js'
+import { SiteSettings } from '../models/SiteSettings.js'
+import { Usage } from '../models/Usage.js'
 import { User } from '../models/User.js'
 
 /** The address that Atlas shows names no database, and MongoDB would then use one called "test". */
@@ -10,7 +15,7 @@ const namesDatabase = uri => /^mongodb(\+srv)?:\/\/[^/]+\/[^?]/i.test(uri)
 /** Connects, then makes sure every index exists. The unique ones stop duplicate accounts. */
 export async function connectDatabase(uri) {
   await mongoose.connect(uri, { serverSelectionTimeoutMS: 10_000, maxPoolSize: 20, ...(namesDatabase(uri) ? {} : { dbName: 'novachat' }) })
-  await Promise.all([User, Conversation, Message, Report].map(model => model.init()))
+  await Promise.all([User, Conversation, Message, Report, ReportEvidence, SiteSettings, AdminAction, Usage, ErrorGroup].map(model => model.init()))
 }
 
 export const closeDatabase = () => mongoose.disconnect()

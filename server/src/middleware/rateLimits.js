@@ -54,6 +54,15 @@ export const requestLimiter = rateLimit({
   message: { error: 'You have sent many chat requests. Try again in an hour.' },
 })
 
+/** A broken page can fail again and again, and this route needs no account. */
+export const errorLimiter = rateLimit({
+  ...shared,
+  windowMs: 60 * MINUTE,
+  limit: 30,
+  keyGenerator: addressKey,
+  message: { error: 'Too many error reports.' },
+})
+
 export const reportLimiter = rateLimit({
   ...shared,
   windowMs: 60 * MINUTE,

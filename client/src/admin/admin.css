@@ -1,0 +1,144 @@
+/* The admin panel. Colours and shared pieces such as cards and buttons come from App.css. */
+.admin {
+  display: flex;
+  height: 100dvh;
+  background:
+    radial-gradient(ellipse 50% 55% at 12% 0%, var(--glow-1), transparent 75%),
+    var(--bg);
+  color: var(--text);
+  font-size: 14px;
+}
+
+.admin-side {
+  width: 230px;
+  flex: 0 0 230px;
+  display: flex;
+  flex-direction: column;
+  padding: 18px 14px;
+  border-right: 1px solid var(--line);
+  background: var(--glass);
+}
+
+.admin-brand { display: flex; align-items: center; gap: 10px; margin: 0 6px 22px; }
+.admin-side nav { display: flex; flex-direction: column; gap: 2px; }
+.admin-side-end { margin-top: auto; }
+
+.admin-link {
+  width: 100%;
+  min-height: 40px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--sub);
+  text-align: left;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.admin-link:hover { background: var(--hover); }
+.admin-link[aria-current] { background: var(--accent-soft); color: var(--accent-text); font-weight: 600; }
+.admin-link .unread { margin-left: auto; }
+
+.admin-main { flex: 1; min-width: 0; overflow: auto; padding: 28px 32px 48px; }
+.admin-main > * { max-width: 860px; margin-inline: auto; }
+.admin-main > h1 { margin-block: 0 20px; font: 700 25px Manrope, sans-serif; letter-spacing: -0.7px; }
+.admin-intro { margin-block: 0 16px; color: var(--muted); line-height: 1.5; }
+.admin-stats { margin-block: 0 14px; }
+
+.admin-warning {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 16px;
+  padding: 11px 14px;
+  border: 1px solid;
+  border-radius: 13px;
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.panel { margin-bottom: 14px; padding: 18px; border: 1px solid var(--line); border-radius: 15px; background: var(--glass); }
+.panel h2 { margin: 0; font: 700 15px Manrope, sans-serif; }
+.panel p { margin: 8px 0 0; color: var(--muted); line-height: 1.5; }
+
+.admin-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.admin-tools .new-chat-search { flex: 1 1 240px; }
+.admin-tools .filter { margin: 0; }
+.card-main { flex: 1; min-width: 0; }
+
+.facts { display: grid; grid-template-columns: max-content 1fr; gap: 9px 22px; margin: 14px 0 0; }
+.facts dt { color: var(--muted); }
+.facts dd { margin: 0; overflow-wrap: anywhere; }
+
+.dialog-part { margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--line); }
+.dialog-part h3 { margin: 0; font: 700 15px Manrope, sans-serif; }
+.dialog-part p { margin: 8px 0 0; }
+.modal .dialog-note { margin: 18px 0 0; }
+.form-button { align-self: flex-start; margin-top: 14px; }
+.small-button:disabled { opacity: 0.5; cursor: not-allowed; }
+.warn { color: var(--danger); }
+
+.secret { display: flex; flex-direction: column; gap: 9px; margin-top: 14px; padding: 13px; border-radius: 12px; background: var(--accent-soft); line-height: 1.45; }
+.secret code { font-size: 17px; user-select: all; overflow-wrap: anywhere; }
+
+/* New accounts per day */
+.chart-readout { font-size: 13px; }
+.chart-readout b { color: var(--text); }
+.chart { display: flex; gap: 10px; margin-top: 18px; }
+.chart-scale { height: 120px; display: flex; flex-direction: column; justify-content: space-between; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; text-align: right; }
+.chart-scale span { height: 0; line-height: 0; }
+
+.chart-days {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  background: linear-gradient(var(--line), var(--line)) 0 0 / 100% 1px no-repeat, linear-gradient(var(--line), var(--line)) 0 60px / 100% 1px no-repeat, linear-gradient(var(--line), var(--line)) 0 120px / 100% 1px no-repeat;
+}
+
+.chart-days li { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: center; border-radius: 6px; }
+.chart-days li:focus-visible { outline: 2px solid var(--accent); }
+.chart-days svg { max-width: 24px; padding: 0 1px; overflow: hidden; }
+.chart-bar { fill: var(--accent); }
+.chart-days li:hover .chart-bar,
+.chart-days li:focus .chart-bar { fill: var(--accent-text); }
+.chart-days span { height: 24px; padding-top: 7px; color: var(--muted); font-size: 12px; white-space: nowrap; }
+
+.charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-bottom: 14px; }
+.charts .panel { margin: 0; }
+
+.areas { margin: 12px 0 0; padding: 0; list-style: none; }
+.areas li { display: flex; justify-content: space-between; gap: 12px; padding: 8px 0; border-top: 1px solid var(--line); }
+.map-link { color: var(--accent-text); }
+
+/* Errors and evidence */
+.cards .error-card { border-left: 3px solid var(--danger); }
+.cards .warn { color: var(--danger); }
+.cards details { margin-top: 10px; color: var(--sub); }
+.cards summary { cursor: pointer; }
+.cards pre { overflow: auto; margin: 8px 0 0; padding: 11px; border-radius: 10px; background: var(--input); font-size: 12px; line-height: 1.5; }
+.evidence-shown { margin: 10px 0; }
+.evidence-shown h3 { margin: 0 0 8px; color: var(--sub); font-size: 13px; font-weight: 600; }
+.evidence-shown blockquote { margin: 0 0 6px; padding: 9px 12px; border-radius: 10px; background: var(--input); white-space: pre-wrap; }
+
+@media (max-width: 900px) {
+  .charts { grid-template-columns: minmax(0, 1fr); }
+}
+
+@media (max-width: 700px) {
+  .admin { flex-direction: column; }
+  .admin-side { width: auto; flex: 0 0 auto; padding: 12px 12px 8px; border-right: 0; border-bottom: 1px solid var(--line); }
+  .admin-brand { margin-bottom: 10px; }
+  .admin-side nav { flex-direction: row; overflow-x: auto; }
+  .admin-side nav .admin-link { width: auto; flex: 0 0 auto; }
+  .admin-side-end { display: flex; margin-top: 4px; }
+  .admin-main { padding: 20px 14px 40px; }
+}

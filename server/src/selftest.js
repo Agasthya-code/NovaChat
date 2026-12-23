@@ -307,45 +307,194 @@ try {
 
   // Reports.
   const report = (token, body) => rawRequest(backendUrl, '/api/reports', { method: 'POST', token, body: JSON.stringify(body) })
-  const aboutC = { kind: 'user', userId: c.user.id, reason: 'spam', details: 'Sends too much' }
+  // C sent A a burst of messages. A attaches two real ones, and one with a changed word.
+  const attach = ({ id, conversationId: chatId, senderId, content, createdAt, proof }) => ({ id, conversationId: chatId, senderId, content, createdAt, proof })
+  const attached = [attach(accepted[1]), attach(accepted[0]), { ...attach(accepted[2]), content: 'I never wrote this' }]
+  const aboutC = { kind: 'user', userId: c.user.id, reason: 'spam', details: 'Sends too much', messages: attached }
   check((await report(a.token, aboutC)).status === 201 && (await report(a.token, aboutC)).status === 409, 'Reporting a user failed, or a repeat was accepted')
   check((await report(b.token, { kind: 'bug', details: 'The button does nothing' })).status === 201, 'Reporting a bug failed')
-  for (const body of [{}, { kind: 'bug', details: 'short' }, { ...aboutC, reason: 'none' }, { ...aboutC, userId: a.user.id }]) check((await report(a.token, body)).status === 400, `A bad report was accepted: ${JSON.stringify(body)}`)
+  for (const body of [{}, { kind: 'bug', details: 'short' }, { ...aboutC, reason: 'none' }, { ...aboutC, userId: a.user.id }, { ...aboutC, messages: 'all' }, { ...aboutC, messages: [null] }, { ...aboutC, messages: Array(51).fill(attached[0]) }, { ...aboutC, messages: [{ ...attached[0], senderId: b.user.id }] }, { ...aboutC, messages: [{ ...attached[0], content: { $ne: '' } }] }]) check((await report(a.token, body)).status === 400, `A bad report was accepted: ${JSON.stringify(body)}`)
   const mine = await request(backendUrl, '/api/reports/mine', { token: a.token })
   check(mine.reports.length === 1 && mine.reports[0].status === 'open', 'My reports did not list exactly my own report')
 
-  // Admin rules. Registration cannot create an admin, the script can.
-  const boss = await request(clientUrl, '/api/auth/register', { method: 'POST', body: JSON.stringify({ name: 'Test Admin', username: `boss_${suffix}`, email: `boss-${suffix}@test.invalid`, password, role: 'admin' }) })
-  check(boss.user.role === 'user', 'Registration created an administrator')
-  const adminPaths = [['GET', '/stats'], ['GET', '/users'], ['GET', '/reports'], ['POST', `/users/${b.user.id}/suspend`], ['POST', `/users/${b.user.id}/restore`], ['PATCH', '/reports/any']]
-  for (const [method, path] of adminPaths) {
-    check((await rawRequest(backendUrl, `/api/admin${path}`, { method, token: boss.token })).status === 403, `A normal user reached ${method} /api/admin${path}`)
-    check((await rawRequest(backendUrl, `/api/admin${path}`, { method })).status === 401, `A signed-out visitor reached ${method} /api/admin${path}`)
-  }
+  // Owner rules. Registration cannot create an owner, the script can, and there is only ever one.
+  const register = (name, extra = {}) => rawRequest(backendUrl, '/api/auth/register', { method: 'POST', body: JSON.stringify({ name: `Test ${name}`, username: `${name}_${suffix}`, email: `${name}-${suffix}@test.invalid`, password, ...extra }) })
+  const boss = (await register('boss', { role: 'owner' })).body
+  check(boss.user.role === 'user', 'Registration created an owner')
   const runNode = (...args) => new Promise(done => spawn(process.execPath, args, { cwd: resolve(here, '..'), stdio: 'ignore', env: { ...process.env, MONGODB_URI: mongo.getUri('selftest') } }).once('exit', done))
-  const runScript = (role, username) => runNode('src/scripts/setAdmin.js', role, username)
-  check(await runScript('admin', 'nobody_here') === 1 && await runScript('admin', `boss_${suffix}`) === 0, 'The admin script failed')
-  const admin = (path, options = {}) => request(backendUrl, `/api/admin${path}`, { token: boss.token, ...options })
-  const adminStats = (await admin('/stats')).stats
-  check(adminStats.total === 4 && adminStats.suspended === 0 && adminStats.openReports === 2 && adminStats.online === 3, `Wrong admin numbers: ${JSON.stringify(adminStats)}`)
-  const adminAnswers = JSON.stringify([adminStats, await admin('/users'), await admin('/reports')])
-  for (const secret of ['Hello from account A', 'burst 1', 'password', '@test.invalid', conversationId]) check(!adminAnswers.includes(secret), `An admin answer contained private data: ${secret}`)
-  check((await inbox(boss.token)).messages.length === 0 && (await request(backendUrl, '/api/conversations', { token: boss.token })).conversations.length === 0, 'An administrator could see private chats')
+  const makeOwner = username => runNode('src/scripts/makeOwner.js', username)
+  // An "admin" from an older version has no power, and loses the old role when an owner is chosen.
+  await User.collection.updateOne({ _id: c.user.id }, { $set: { role: 'admin' } })
+  const asAdmin = (path, { token = boss.token, adminToken, body, ...options } = {}) => rawRequest(backendUrl, `/api/admin${path}`, { token, headers: adminToken ? { 'x-admin-token': adminToken } : {}, ...(body ? { body: JSON.stringify(body) } : {}), ...options })
+  const adminRoutes = [
+    ['GET', '/overview'], ['GET', '/users'], ['GET', `/users/${b.user.id}`], ['PATCH', `/users/${b.user.id}`], ['DELETE', `/users/${b.user.id}`],
+    ...['suspend', 'restore', 'sign-out', 'temporary-password'].map(action => ['POST', `/users/${b.user.id}/${action}`]),
+    ['GET', '/reports'], ['PATCH', '/reports/any'], ['GET', '/errors'], ['PATCH', '/errors/any'], ['PATCH', '/settings'], ['GET', '/activity'],
+  ]
+  // Counts the routes in the file, so a new one cannot be forgotten in the list above.
+  const declared = readFileSync(resolve(here, 'routes/admin.js'), 'utf8').match(/^router\.(get|post|patch|put|delete)\(/gm).length
+  check(declared === adminRoutes.length + 1, `The self-test knows ${adminRoutes.length + 1} admin routes, but there are ${declared}`)
+  for (const [method, path] of [['POST', '/unlock'], ...adminRoutes]) {
+    for (const [who, token, expected] of [['A normal user', a.token, 403], ['An old admin', c.token, 403], ['A signed-out visitor', '', 401]]) {
+      const { status } = await asAdmin(path, { method, token, body: method === 'GET' ? undefined : { password } })
+      check(status === expected, `${who} got ${status} from ${method} /api/admin${path}`)
+    }
+  }
+  check(await makeOwner('nobody_here') === 1 && await makeOwner(`userb2_${suffix}`) === 0 && await makeOwner(`boss_${suffix}`) === 0, 'The owner script failed')
+  check(await User.countDocuments({ role: 'owner' }) === 1 && await User.countDocuments({ role: 'user' }) === 3, 'Choosing a new owner left the old one, or an old admin, in place')
+  check(await User.updateOne({ _id: a.user.id }, { role: 'owner' }).then(() => false, error => error.code === 11000), 'The database accepted a second owner')
+
+  // The panel stays locked until the owner types the password. A session alone is not enough.
+  for (const [method, path] of adminRoutes) check((await asAdmin(path, { method })).status === 423, `${method} /api/admin${path} worked while the panel was locked`)
+  const unlock = secret => asAdmin('/unlock', { method: 'POST', body: { password: secret } })
+  check((await unlock('wrong-password')).status === 400 && (await unlock({ $ne: '' })).status === 400, 'A wrong password unlocked the panel')
+  const { adminToken } = (await unlock(password)).body
+  check(adminToken, 'The right password did not unlock the panel')
+  for (const wrong of [boss.token, 'nonsense', `${adminToken}x`]) check((await asAdmin('/overview', { adminToken: wrong })).status === 423, 'Something else than the admin token opened the panel')
+  check((await asAdmin('/overview', { adminToken, token: a.token })).status === 403, 'A stolen admin token worked in another account')
+  check((await asAdmin('/overview', { adminToken, token: adminToken })).status === 401, 'An admin token worked as a session')
+  const admin = async (path, options = {}) => {
+    const { status, body, headers } = await asAdmin(path, { adminToken, ...options })
+    if (status !== 200) throw new Error(`/api/admin${path} returned ${status}: ${body.error}`)
+    return { ...body, headers }
+  }
+
+  const overview = await admin('/overview')
+  check(overview.stats.total === 4 && overview.stats.suspended === 0 && overview.stats.openReports === 2 && overview.stats.online === 3, `Wrong admin numbers: ${JSON.stringify(overview.stats)}`)
+  check(overview.days.length === 14 && overview.days.reduce((sum, day) => sum + day.signUps, 0) === 4 && overview.days.reduce((sum, day) => sum + day.messages, 0) >= 10 && overview.server.databaseBytes > 0, `Wrong overview: ${JSON.stringify(overview)}`)
+  check((await admin('/overview?days=30')).days.length === 30 && (await asAdmin('/overview?days=9999', { adminToken })).status === 400, 'The period of the overview is wrong')
+  const lists = JSON.stringify([overview, await admin('/users'), await admin('/activity')])
+  for (const secret of ['Hello from account A', 'burst 1', '"password', '@test.invalid', conversationId]) check(!lists.includes(secret), `An admin list contained private data: ${secret}`)
+  const detail = (await admin(`/users/${a.user.id}`)).user
+  check(detail.email === `usera-${suffix}@test.invalid` && detail.reportsSent === 1 && detail.online === true && !('passwordHash' in detail) && !('tokenVersion' in detail), 'The account details were wrong or showed too much')
+  check((await admin(`/users?q=USERA-${suffix}@test.invalid`)).users.length === 1 && (await admin('/users?q=test.invalid')).users.length === 0, 'Finding a person by the full email does not work, or part of one is enough')
+  check((await inbox(boss.token)).messages.length === 0 && (await request(backendUrl, '/api/conversations', { token: boss.token })).conversations.length === 0, 'The owner could see private chats')
   const openReport = (await admin('/reports')).reports.find(item => item.kind === 'user')
-  await admin(`/reports/${openReport.id}`, { method: 'PATCH', body: JSON.stringify({ status: 'resolved' }) })
+  // The owner reads exactly what was attached, in order, and sees which messages are proven real.
+  check(openReport.evidence.map(item => `${item.content}|${item.verified}|${item.fromReporter}`).join() === 'burst 0|true|false,burst 1|true|false,I never wrote this|false|false', `The attached messages are wrong: ${JSON.stringify(openReport.evidence)}`)
+  check(!('evidence' in mine.reports[0]) && !JSON.stringify(await admin('/reports')).includes('burst 3'), 'Messages that nobody attached reached the owner')
+  await admin(`/reports/${openReport.id}`, { method: 'PATCH', body: { status: 'resolved' } })
   check((await request(backendUrl, '/api/reports/mine', { token: a.token })).reports[0].status === 'resolved', 'The reporter did not see the new status')
 
+  // Time and storage: measured by the server, and only numbers.
+  socketA.emit('app:active', { chatBytes: 'many', chatMessages: -5 })
+  await delay(1200)
+  socketA.emit('app:active', { chatBytes: 4096, chatMessages: 20, seconds: 99999 })
+  await delay(300)
+  const used = (await admin(`/users/${a.user.id}`)).user
+  check(used.device.chatBytes === 4096 && used.device.chatMessages === 20 && used.activeSeconds >= 1 && used.activeSeconds < 30 && used.weekSeconds === used.activeSeconds, `Time or storage is wrong: ${JSON.stringify(used)}`)
+  check(used.messagesSent >= 2 && used.storage.accountBytes > 0 && used.lastSeenAt, 'The numbers of one person are missing')
+
+  // Location: only with the person's choice, never exact, and gone when they switch it off.
+  const place = (method, body) => rawRequest(backendUrl, '/api/users/me/location', { method, token: a.token, ...(body ? { body: JSON.stringify(body) } : {}) })
+  check(used.location === null && (await admin('/overview')).areas.length === 0, 'A location existed before anyone shared one')
+  for (const body of [{}, { latitude: '19', longitude: 72 }, { latitude: 91, longitude: 0 }]) check((await place('PUT', body)).status === 400, `A bad location was accepted: ${JSON.stringify(body)}`)
+  check((await place('PUT', { latitude: 19.07609, longitude: 72.87772 })).body.user.sharesLocation === true, 'Sharing a location failed')
+  const shared = (await admin(`/users/${a.user.id}`)).user.location
+  check(shared.latitude === 19.1 && shared.longitude === 72.9 && (await admin('/overview')).areas[0].people === 1, 'The location was kept exactly, or not at all')
+  check(!JSON.stringify(await request(backendUrl, '/api/conversations', { token: b.token })).includes('19.1'), 'Another user could see the location')
+  check((await place('DELETE')).body.user.sharesLocation === false && !(await User.findById(a.user.id).lean()).location, 'The location stayed after it was switched off')
+
+  // Errors: the same bug is counted once, private values are removed, and a fixed bug that returns opens again.
+  const sendError = body => rawRequest(backendUrl, '/api/errors', { method: 'POST', body: JSON.stringify(body) })
+  const bug = number => ({ name: 'TypeError', message: `Cannot read 'map' of item ${number} for "secret words" of asha@test.invalid`, stack: `TypeError: secret words\n    at Feed (https://site.example/assets/index.js?token=abc:1:${number})`, place: 'chats', version: 'abc1234' })
+  await sendError(bug(1)); await sendError(bug(22))
+  const [filed, ...otherErrors] = (await admin('/errors')).errors
+  check(otherErrors.length === 0 && filed.count === 2 && filed.source === 'browser' && filed.version === 'abc1234' && filed.message.includes("'map'") && filed.stack.includes('at Feed'), `The error was not filed correctly: ${JSON.stringify([filed, otherErrors])}`)
+  for (const secret of ['secret words', 'asha@', 'token=abc']) check(!JSON.stringify(filed).includes(secret), `An error kept private data: ${secret}`)
+  check((await sendError({})).status === 400, 'An empty error was accepted')
+  await admin(`/errors/${filed.id}`, { method: 'PATCH', body: { status: 'fixed' } })
+  check((await admin('/overview')).stats.openErrors === 0, 'A fixed error still counted as open')
+  await sendError(bug(3))
+  const returned = (await admin('/errors')).errors[0]
+  check(returned.cameBack && returned.count === 3, 'A fixed bug that came back was not opened again')
+  let reportsSent = 0
+  while ((await sendError(bug(4))).status === 202 && reportsSent < 50) reportsSent++
+  check(reportsSent <= 30, 'Error reports were not limited')
+
   // Suspending signs a user out everywhere at once. Restoring lets them back in.
-  const closedAtC = new Promise(done => socketC.once('disconnect', done))
+  const closing = (socket, message) => Promise.race([new Promise(done => socket.once('disconnect', done)), delay(3000).then(() => { throw new Error(message) })])
+  const statusOf = async token => (await rawRequest(backendUrl, '/api/conversations', { token })).status
+  const closedAtC = closing(socketC, 'The suspended user stayed connected')
   await admin(`/users/${c.user.id}/suspend`, { method: 'POST' })
-  await Promise.race([closedAtC, delay(3000).then(() => { throw new Error('The suspended user stayed connected') })])
-  check((await rawRequest(backendUrl, '/api/conversations', { token: c.token })).status === 401, 'A suspended user could still use the API')
+  await closedAtC
+  check(await statusOf(c.token) === 401, 'A suspended user could still use the API')
   check((await connect(clientUrl, c.token).then(() => null, error => error))?.data?.code === 'INVALID_SESSION', 'A suspended user could reconnect')
   check((await request(backendUrl, `/api/users/search?q=userc_${suffix}`, { token: a.token })).users.length === 0, 'Search still showed a suspended user')
-  check((await rawRequest(backendUrl, `/api/admin/users/${boss.user.id}/suspend`, { method: 'POST', token: boss.token })).status === 400, 'An administrator could suspend themselves')
+  check((await admin('/users?status=suspended')).users.map(user => user.id).join() === c.user.id, 'The filter for suspended users is wrong')
   await admin(`/users/${c.user.id}/restore`, { method: 'POST' })
-  check((await rawRequest(backendUrl, '/api/conversations', { token: c.token })).status === 200, 'A restored user could not come back')
-  check(await runScript('user', `boss_${suffix}`) === 0 && (await rawRequest(backendUrl, '/api/admin/stats', { token: boss.token })).status === 403, 'Removing the admin role did not work at once')
+  check(await statusOf(c.token) === 200, 'A restored user could not come back')
+
+  // The owner's own account is safe from every button in the panel.
+  for (const [method, path] of adminRoutes.filter(([method, path]) => method !== 'GET' && path.startsWith('/users/'))) {
+    const { status } = await asAdmin(path.replace(b.user.id, boss.user.id), { method, adminToken, body: { username: `boss_${suffix}` } })
+    check(status === 400, `${method} ${path} worked on the owner account`)
+  }
+  check((await asAdmin('/users/nobody/suspend', { method: 'POST', adminToken })).status === 404, 'An unknown user was accepted')
+
+  // Fixing a profile, signing out, a temporary password, and deleting, all on an account with a chat.
+  const dan = (await register('dan')).body
+  const danChat = (await askChat(dan.token, a.user.id)) && (await chatWith(a.token, dan.user.id)).id
+  await acceptChat(a.token, danChat)
+  await sendMessage(socketA, danChat, 'waiting for dan')
+  const renamedAtA = waitFor(socketA, 'user:updated', person => person.id === dan.user.id)
+  await admin(`/users/${dan.user.id}`, { method: 'PATCH', body: { name: 'Dan Fixed', username: `dan2_${suffix}`, bio: '', role: 'owner' } })
+  const renamed = await renamedAtA
+  check(renamed.name === 'Dan Fixed' && !('email' in renamed) && (await admin(`/users/${dan.user.id}`)).user.role === 'user', 'Editing a profile went wrong')
+  check((await asAdmin(`/users/${dan.user.id}`, { method: 'PATCH', adminToken, body: { name: 'Dan', username: `usera_${suffix}`, bio: '' } })).status === 409, 'A taken username was accepted in the panel')
+  const danSocket = await connect(clientUrl, dan.token)
+  const danClosed = closing(danSocket, 'Signing out left a connection open')
+  await admin(`/users/${dan.user.id}/sign-out`, { method: 'POST' })
+  await danClosed
+  check(await statusOf(dan.token) === 401, 'A session survived "sign out everywhere"')
+  const danLogin = secret => rawRequest(backendUrl, '/api/auth/login', { method: 'POST', body: JSON.stringify({ email: `dan-${suffix}@test.invalid`, password: secret }) })
+  const danAgain = await danLogin(password)
+  check(danAgain.status === 200, 'Signing out changed the password')
+  const temporary = await admin(`/users/${dan.user.id}/temporary-password`, { method: 'POST' })
+  check(temporary.headers.get('cache-control') === 'no-store', 'The temporary password could be stored by the browser')
+  check(await statusOf(danAgain.body.token) === 401 && (await danLogin(password)).status === 401 && (await danLogin(temporary.password)).status === 200, 'The temporary password does not work')
+  check((await asAdmin(`/users/${dan.user.id}`, { method: 'DELETE', adminToken })).status === 400 && await User.exists({ _id: dan.user.id }), 'An account was deleted without its username')
+  const chatGoneAtA = waitFor(socketA, 'conversations:changed')
+  await admin(`/users/${dan.user.id}`, { method: 'DELETE', body: { username: `dan2_${suffix}` } })
+  await chatGoneAtA
+  check(!(await User.exists({ _id: dan.user.id })) && !(await Conversation.exists({ 'members.userId': dan.user.id })) && !(await Message.exists({ conversationId: danChat })), 'Deleting an account left something behind')
+  check((await chatWith(a.token, b.user.id)).status === 'accepted' && (await danLogin(temporary.password)).status === 401, 'Deleting an account touched another chat, or it can still sign in')
+
+  // Settings for the whole website. Everyone may read them, only the owner may change them.
+  const readSite = async () => (await request(backendUrl, '/api/site')).site
+  const setSite = body => admin('/settings', { method: 'PATCH', body })
+  check(JSON.stringify(await readSite()) === JSON.stringify({ signupsOpen: true, paused: false, announcement: '' }), 'The first settings are wrong')
+  for (const body of [{ paused: 'yes' }, { signupsOpen: null }, { announcement: 5 }, { announcement: 'x'.repeat(201) }]) check((await asAdmin('/settings', { method: 'PATCH', adminToken, body })).status === 400, `A bad setting was accepted: ${JSON.stringify(body)}`)
+  const announcedAtA = waitFor(socketA, 'site:changed')
+  await setSite({ signupsOpen: false, announcement: ' Hello all ' })
+  check((await announcedAtA).announcement === 'Hello all' && (await readSite()).signupsOpen === false, 'The settings did not reach everyone')
+  check((await register('late')).status === 403, 'Someone registered while sign-ups were closed')
+  await setSite({ signupsOpen: true, announcement: '' })
+  const bossSocket = await connect(clientUrl, boss.token)
+  const pausedAtA = closing(socketA, 'A user stayed connected while the website was paused')
+  await setSite({ paused: true })
+  await pausedAtA
+  check(await statusOf(a.token) === 503 && (await register('late')).status === 503, 'A paused website could still be used')
+  check((await connect(clientUrl, a.token).then(() => null, error => error))?.data?.code === 'PAUSED', 'A paused website accepted a connection')
+  check(bossSocket.connected && await statusOf(boss.token) === 200, 'The owner was locked out by the pause')
+  await setSite({ paused: false })
+  check(await statusOf(a.token) === 200, 'People were signed out by the pause')
+  socketA.connect()
+  await waitFor(socketA, 'connect')
+
+  // The log names every kind of action, newest first, and never a password.
+  const log = [...(await admin('/activity')).actions, ...(await admin('/activity?page=1')).actions]
+  for (const action of ['unlock', 'unlock-failed', 'suspend', 'restore', 'edit-profile', 'sign-out', 'temporary-password', 'delete', 'report', 'open-signups', 'close-signups', 'announcement', 'pause', 'resume', 'error-fixed']) check(log.some(item => item.action === action), `The log misses "${action}"`)
+  check(!JSON.stringify(log).includes(temporary.password) && log[0].action === 'resume', 'The log is out of order or holds a password')
+
+  // Losing the role, or a new password, locks the panel at once.
+  check(await makeOwner(`userb2_${suffix}`) === 0 && (await asAdmin('/overview', { adminToken })).status === 403, 'A former owner could still open the panel')
+  check(await makeOwner(`boss_${suffix}`) === 0 && (await asAdmin('/overview', { adminToken })).status === 200, 'The owner did not get the panel back')
+  const newBoss = await request(backendUrl, '/api/auth/password', { method: 'POST', token: boss.token, body: JSON.stringify({ currentPassword: password, newPassword: `${password}2` }) })
+  check((await asAdmin('/overview', { token: newBoss.token, adminToken })).status === 423, 'The panel stayed open after a password change')
+  let guesses = 0
+  while ((await asAdmin('/unlock', { method: 'POST', token: newBoss.token, body: { password: 'wrong-password' } })).status === 400 && guesses < 20) guesses++
+  check(guesses <= 10, 'Guessing the admin password was not limited')
 
   // Changing the password ends every other session.
   const changePassword = body => rawRequest(backendUrl, '/api/auth/password', { method: 'POST', token: a.token, body: JSON.stringify(body) })
@@ -405,7 +554,7 @@ try {
   processes.push(onlineProcess)
   await waitForHttp(`${onlineUrl}/api/health`, onlineProcess, 'Production server')
   for (const [origin, allowed] of [[website, website], ['https://other.example', null], ['http://localhost:5173', null]]) {
-    const preflight = await fetch(`${onlineUrl}/api/auth/login`, { method: 'OPTIONS', headers: { origin, 'access-control-request-method': 'POST', 'access-control-request-headers': 'content-type,authorization' } })
+    const preflight = await fetch(`${onlineUrl}/api/auth/login`, { method: 'OPTIONS', headers: { origin, 'access-control-request-method': 'POST', 'access-control-request-headers': 'content-type,authorization,x-admin-token' } })
     check(preflight.headers.get('access-control-allow-origin') === allowed, `In production the answer for the website ${origin} was wrong`)
   }
   const dana = { name: 'Dana', username: `dana_${suffix}`, email: `dana-${suffix}@test.invalid`, password }
@@ -424,7 +573,9 @@ try {
 
   console.log('PASS: start-up rules, Vite proxy/CORS, registration, bcrypt, login, search, chat requests, live two-way messaging, ticks, and deletion from the server after delivery.')
   console.log('PASS: 400 for bad input, security headers, malformed messages, outsider access, private online status, waiting messages, message and login limits, and invalid sessions.')
-  console.log('PASS: declining and ending chats, profiles, reports, admin rules and privacy, suspend and restore, password change and reset, and the import of old SQLite data.')
+  console.log('PASS: declining and ending chats, profiles, reports, password change and reset, and the import of old SQLite data.')
+  console.log('PASS: the admin panel: only the one owner, only after the password, every route and button, sign-ups, announcement, pause, and the activity log.')
+  console.log('PASS: messages attached to reports, proof that they are real, time and storage per person, locations only by choice, and error reports without private data.')
   console.log('PASS: production settings: only your website is allowed, the database name, and login limits for each visitor.')
 } catch (error) {
   console.error('FAIL:', error.message, error.cause?.message ?? '')

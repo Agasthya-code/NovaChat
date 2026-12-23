@@ -5,13 +5,16 @@ import { formatDate } from '../lib/format'
 import { errorText, type Request } from '../services/api'
 import type { AuthResponse, ChatStats, OwnReport, User } from '../services/types'
 import { ChatStorage } from './ChatStorage'
+import { LocationChoice } from './LocationChoice'
 import { Modal } from './Modal'
+import { PrivacyNote } from './PrivacyNote'
 import { Stat } from './Stat'
 import { Tabs } from './Tabs'
 
-type Tab = 'dashboard' | 'profile' | 'password'
+export type AccountTab = 'dashboard' | 'profile' | 'password' | 'privacy'
 
 interface Props {
+  startTab: AccountTab
   user: User
   stats: ChatStats
   keepMode: KeepMode
@@ -25,19 +28,20 @@ interface Props {
   onClose: () => void
 }
 
-export function AccountDialog({ onClose, ...props }: Props) {
-  const [tab, setTab] = useState<Tab>('dashboard')
+export function AccountDialog({ startTab, onClose, ...props }: Props) {
+  const [tab, setTab] = useState(startTab)
   return (
     <Modal title="Your account" className="wide" onClose={onClose}>
-      <Tabs value={tab} onChange={setTab} tabs={[{ id: 'dashboard', label: 'Dashboard' }, { id: 'profile', label: 'Profile' }, { id: 'password', label: 'Password' }]} />
+      <Tabs value={tab} onChange={setTab} tabs={[{ id: 'dashboard', label: 'Dashboard' }, { id: 'profile', label: 'Profile' }, { id: 'password', label: 'Password' }, { id: 'privacy', label: 'Privacy' }]} />
       {tab === 'dashboard' && <Dashboard {...props} />}
       {tab === 'profile' && <ProfileForm {...props} />}
       {tab === 'password' && <PasswordForm {...props} />}
+      {tab === 'privacy' && <><LocationChoice {...props} /><PrivacyNote /></>}
     </Modal>
   )
 }
 
-type PanelProps = Omit<Props, 'onClose'>
+type PanelProps = Omit<Props, 'startTab' | 'onClose'>
 
 const reasonLabels: Record<string, string> = { spam: 'spam', harassment: 'harassment', impersonation: 'impersonation', other: 'other' }
 

@@ -7,8 +7,7 @@
     "dev": "node src/scripts/dev.js",
     "start": "node src/server.js",
     "selftest": "node src/selftest.js",
-    "make-admin": "node src/scripts/setAdmin.js admin",
-    "remove-admin": "node src/scripts/setAdmin.js user",
+    "make-owner": "node src/scripts/makeOwner.js",
     "reset-password": "node src/scripts/resetPassword.js",
     "import-sqlite": "node src/scripts/importSqlite.js"
   },

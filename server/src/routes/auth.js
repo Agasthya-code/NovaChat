@@ -1,17 +1,20 @@
 import { Router } from 'express'
 import bcrypt from 'bcryptjs'
-import { authenticate, signToken } from '../middleware/auth.js'
+import { authenticate, PAUSED, signToken } from '../middleware/auth.js'
 import { loginAddressLimiter, loginLimiter, passwordLimiter, registerLimiter } from '../middleware/rateLimits.js'
+import { getSettings } from '../services/settings.js'
 import { changePassword, createUser, findCredentials, findOwnProfile, findSession, findTaken } from '../services/users.js'
-import { asText, emailError, nameError, passwordError, usernameError } from '../utils/validation.js'
+import { asPassword, asText, emailError, nameError, passwordError, usernameError } from '../utils/validation.js'
 
 const router = Router()
 const sessionFor = async id => ({ token: signToken(await findSession(id)), user: await findOwnProfile(id) })
-const asPassword = value => typeof value === 'string' ? value : '' // spaces are allowed, so no trim
 
 // Only these four fields are read. A "role" sent by the browser is ignored:
-// administrators are made with `npm run make-admin` on the server.
+// the owner is chosen with `npm run make-owner`, never through this route.
 router.post('/register', registerLimiter, async (req, res) => {
+  const { paused, signupsOpen } = await getSettings()
+  if (paused) return res.status(503).json({ error: PAUSED })
+  if (!signupsOpen) return res.status(403).json({ error: 'New accounts are closed at the moment. People with an account can still sign in.' })
   const name = asText(req.body.name)
   const username = asText(req.body.username).toLowerCase()
   const email = asText(req.body.email).toLowerCase()

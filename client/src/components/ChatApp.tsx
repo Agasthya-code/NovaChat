@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useMemo, useState, type KeyboardEvent } from 'react'
-import { ArrowLeft, ChevronLeft, ChevronRight, Info, LogOut, Moon, PanelRightClose, Plus, Search, Send, ShieldCheck, Smile, Sparkles, Sun, UserPlus, X } from 'lucide-react'
+import { ArrowLeft, ChevronLeft, ChevronRight, Info, LogOut, Moon, PanelRightClose, Plus, Search, Send, Smile, Sparkles, Sun, UserPlus, X } from 'lucide-react'
 import { useChat } from '../hooks/useChat'
+import { TEAM_EXPLAINED } from '../lib/brand'
 import { contactLabel } from '../lib/contact'
 import { formatTime } from '../lib/format'
 import type { Theme } from '../lib/theme'
 import { api, errorText, isInvalidSession, type Request } from '../services/api'
-import type { AuthResponse, User } from '../services/types'
-import { AccountDialog } from './AccountDialog'
-import { AdminDialog } from './AdminDialog'
+import type { AuthResponse, SiteSettings, User } from '../services/types'
+import { AccountDialog, type AccountTab } from './AccountDialog'
 import { Avatar } from './Avatar'
 import { ChatRequests } from './ChatRequests'
 import { ContactPanel } from './ContactPanel'
@@ -17,6 +17,8 @@ import { PersonRow } from './PersonRow'
 import { ReportDialog } from './ReportDialog'
 
 const shortcutLabel = /Mac|iPhone|iPad/.test(navigator.userAgent) ? '⌘ K' : 'Ctrl K'
+
+const ASKED_KEY = 'novachat-asked-location'
 
 interface Props {
   token: string
@@ -28,22 +30,28 @@ interface Props {
   onNewSession: (data: AuthResponse) => void
   onLogout: () => void
   onInvalidSession: (message?: string) => void
+  onSiteChange: (site: SiteSettings) => void
 }
 
 /** The signed-in screen. It is removed on logout, which also clears all chat data from memory. */
-export function ChatApp({ token, user, theme, toggleTheme, notify, onUserChange, onNewSession, onLogout, onInvalidSession }: Props) {
+export function ChatApp({ token, user, theme, toggleTheme, notify, onUserChange, onNewSession, onLogout, onInvalidSession, onSiteChange }: Props) {
   const {
-    conversations, requests, active, messages, loading, hasOlder, typing, connected, draft, stats, keepMode,
+    conversations, requests, active, messages, allActiveMessages, loading, hasOlder, typing, connected, draft, stats, keepMode,
     setDraft, send, loadOlder, openConversation, contact, acceptRequest, closeChat, setKeepMode, clearMessages,
-  } = useChat({ token, user, notify, onInvalidSession })
+  } = useChat({ token, user, notify, onInvalidSession, onSiteChange })
   const light = theme === 'light'
   const [query, setQuery] = useState('')
   const [people, setPeople] = useState<User[]>([])
   const [infoOpen, setInfoOpen] = useState(() => window.matchMedia('(min-width: 1051px)').matches)
   const [collapsed, setCollapsed] = useState(false)
   const [emojiOpen, setEmojiOpen] = useState(false)
-  const [dialog, setDialog] = useState<'new-message' | 'account' | 'admin' | 'report-bug' | 'report-user' | null>(null)
+  const [dialog, setDialog] = useState<'new-message' | 'account' | 'report-bug' | 'report-user' | null>(null)
   const closeDialog = () => setDialog(null)
+  const [accountTab, setAccountTab] = useState<AccountTab>('dashboard')
+  const openAccount = (tab: AccountTab) => { setAccountTab(tab); setDialog('account') }
+  // Asked once on this device. Nothing is shared by this question: the switch in "Privacy" does that.
+  const [askLocation, setAskLocation] = useState(() => !user.sharesLocation && !localStorage.getItem(ASKED_KEY))
+  const answerLocation = () => { localStorage.setItem(ASKED_KEY, 'yes'); setAskLocation(false) }
   const [newQuery, setNewQuery] = useState('')
   const [newPeople, setNewPeople] = useState<User[]>([])
   const filteredConversations = useMemo(() => conversations.filter(conversation => `${conversation.user.name} ${conversation.user.username} ${conversation.lastMessage?.content ?? ''}`.toLowerCase().includes(query.toLowerCase())), [conversations, query])
@@ -150,9 +158,8 @@ export function ChatApp({ token, user, theme, toggleTheme, notify, onUserChange,
         <button className="settings-link" onClick={toggleTheme} aria-label={light ? 'Switch to dark theme' : 'Switch to light theme'}>
           {light ? <Moon size={17} /> : <Sun size={17} />}{!collapsed && (light ? 'Dark appearance' : 'Light appearance')}
         </button>
-        {user.role === 'admin' && <button className="settings-link" onClick={() => setDialog('admin')} aria-label="Admin"><ShieldCheck size={17} />{!collapsed && 'Admin'}</button>}
         <div className="user-card">
-          <button className="user-button" onClick={() => setDialog('account')} title="Your account" aria-label="Your account">
+          <button className="user-button" onClick={() => openAccount('dashboard')} title="Your account" aria-label="Your account">
             <Avatar user={{ ...user, online: true }} />
             {!collapsed && <span className="user-copy"><b>{user.name}</b><span>@{user.username}</span></span>}
           </button>
@@ -193,15 +200,19 @@ export function ChatApp({ token, user, theme, toggleTheme, notify, onUserChange,
         <h1>Good conversations<br />start <em>here.</em></h1>
         <p>A quieter, more thoughtful place to stay close<br />to the people who matter.</p>
         <button className="primary-button" onClick={openNewMessage}><Plus size={17} /> Start a conversation</button>
+        {askLocation && <div className="ask">
+          <p>Would you share your approximate area with {TEAM_EXPLAINED}? It helps to improve the app. It is your choice.</p>
+          <button className="small-button" onClick={() => { answerLocation(); openAccount('privacy') }}>Tell me more</button>
+          <button className="small-button" onClick={answerLocation}>No, thanks</button>
+        </div>}
       </div>}
     </section>
 
     {active && infoOpen && <ContactPanel chat={active} onClear={() => void clearMessages(active.id)} onEnd={() => void closeChat(active.id)} onReport={() => setDialog('report-user')} onClose={() => setInfoOpen(false)} />}
     {!connected && <div className="connection-notice" role="status">Reconnecting to NovaChat…</div>}
     {dialog === 'new-message' && <NewMessageDialog query={newQuery} people={newPeople} actionFor={actionFor} onQueryChange={setNewQuery} onSelect={person => void choosePerson(person)} onClose={closeDialog} />}
-    {dialog === 'account' && <AccountDialog user={user} stats={stats} keepMode={keepMode} onKeepModeChange={mode => void setKeepMode(mode)} onClearChats={() => void clearMessages()} request={request} notify={notify} onUserChange={onUserChange} onNewSession={onNewSession} onReportBug={() => setDialog('report-bug')} onClose={closeDialog} />}
-    {dialog === 'admin' && <AdminDialog request={request} notify={notify} onClose={closeDialog} />}
-    {dialog === 'report-bug' && <ReportDialog request={request} onSent={() => { notify('Thank you. Your report was sent.'); setDialog('account') }} onClose={closeDialog} />}
-    {dialog === 'report-user' && active && <ReportDialog person={active.user} request={request} onSent={() => { notify('Thank you. Your report was sent.'); closeDialog() }} onClose={closeDialog} />}
+    {dialog === 'account' && <AccountDialog startTab={accountTab} user={user} stats={stats} keepMode={keepMode} onKeepModeChange={mode => void setKeepMode(mode)} onClearChats={() => void clearMessages()} request={request} notify={notify} onUserChange={onUserChange} onNewSession={onNewSession} onReportBug={() => setDialog('report-bug')} onClose={closeDialog} />}
+    {dialog === 'report-bug' && <ReportDialog request={request} onSent={() => { notify('Thank you. Your report was sent.'); openAccount('dashboard') }} onClose={closeDialog} />}
+    {dialog === 'report-user' && active && <ReportDialog person={active.user} messages={allActiveMessages} request={request} onSent={() => { notify('Thank you. Your report was sent.'); closeDialog() }} onClose={closeDialog} />}
   </main>
 }

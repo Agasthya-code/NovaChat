@@ -1,7 +1,7 @@
 import { Router } from 'express'
 import { authenticate } from '../middleware/auth.js'
-import { listPeerIds } from '../services/conversations.js'
-import { findOwnProfile, searchUsers, updateProfile } from '../services/users.js'
+import { announceProfile } from '../services/profileUpdates.js'
+import { findOwnProfile, searchUsers, setLocation, updateProfile } from '../services/users.js'
 import { asText, bioError, nameError, usernameError } from '../utils/validation.js'
 
 const router = Router()
@@ -22,10 +22,21 @@ router.patch('/me', async (req, res) => {
   const error = nameError(name) || usernameError(username) || bioError(bio)
   if (error) return res.status(400).json({ error })
   if (!(await updateProfile(req.userId, { name, username, bio }))) return res.status(409).json({ error: 'That username is already taken.' })
-  const user = await findOwnProfile(req.userId)
-  const { id, avatar } = user
-  for (const peerId of await listPeerIds(id)) req.app.get('io').to(`user:${peerId}`).emit('user:updated', { id, name, username, avatar, bio })
-  res.json({ user })
+  await announceProfile(req.app.get('io'), req.userId)
+  res.json({ user: await findOwnProfile(req.userId) })
+})
+
+// Sharing a location is always a choice. The app asks, rounds it, and can remove it at any time.
+router.put('/me/location', async (req, res) => {
+  const { latitude, longitude } = req.body
+  if (!Number.isFinite(latitude) || !Number.isFinite(longitude) || Math.abs(latitude) > 90 || Math.abs(longitude) > 180) return res.status(400).json({ error: 'That is not a location.' })
+  await setLocation(req.userId, { latitude, longitude })
+  res.json({ user: await findOwnProfile(req.userId) })
+})
+
+router.delete('/me/location', async (req, res) => {
+  await setLocation(req.userId, null)
+  res.json({ user: await findOwnProfile(req.userId) })
 })
 
 export default router

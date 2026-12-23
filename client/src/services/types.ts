@@ -6,7 +6,8 @@ export interface User {
   avatar: string
   bio?: string
   /** Only present on your own account. */
-  role?: 'user' | 'admin'
+  role?: 'user' | 'owner'
+  sharesLocation?: boolean
   online?: boolean
 }
 
@@ -16,6 +17,8 @@ export interface Message {
   senderId: string
   content: string
   createdAt: string
+  /** Lets the server check later that this message is real, if you attach it to a report. */
+  proof?: string
 }
 
 /** A chat or a chat request, as the server describes it. It holds no messages. */
@@ -71,24 +74,74 @@ export interface OwnReport extends Report {
   reportedUsername: string | null
 }
 
+/** What the owner set for the whole website. Everyone can read it. */
+export interface SiteSettings {
+  signupsOpen: boolean
+  paused: boolean
+  announcement: string
+}
+
 export interface AdminUser {
   id: string
   name: string
   username: string
-  role: 'user' | 'admin'
+  avatar: string
+  role: 'user' | 'owner'
   createdAt: string
   suspendedAt: string | null
+  lastSeenAt: string | null
+  activeSeconds: number
 }
 
 export interface AdminReport extends Report {
-  reporterUsername: string
-  reportedUser: Omit<AdminUser, 'createdAt'> | null
+  /** Null when that account was deleted. The same goes for the reported user. */
+  reporterUsername: string | null
+  reportedUser: Pick<AdminUser, 'id' | 'name' | 'username' | 'role' | 'suspendedAt'> | null
+  /** The messages that the reporter chose to attach. */
+  evidence: { fromReporter: boolean; content: string; createdAt: string; verified: boolean }[]
 }
 
-export interface AdminStats {
-  total: number
-  online: number
-  newThisWeek: number
-  suspended: number
-  openReports: number
+export interface AdminUserDetails extends AdminUser {
+  email: string
+  bio: string
+  online: boolean
+  reportsAbout: number
+  reportsSent: number
+  weekSeconds: number
+  messagesSent: number
+  /** Reported by the device they used last. */
+  device: { chatBytes: number; chatMessages: number; reportedAt: string } | null
+  location: { latitude: number; longitude: number; updatedAt: string } | null
+  storage: { accountBytes: number; waitingMessages: number; waitingBytes: number }
+}
+
+export interface AdminOverview {
+  stats: { total: number; online: number; newThisWeek: number; suspended: number; openReports: number; openErrors: number }
+  days: { date: string; signUps: number; people: number; minutes: number; messages: number }[]
+  areas: { latitude: number; longitude: number; people: number }[]
+  server: { databaseBytes: number | null; startedAt: string }
+}
+
+export interface AdminAction {
+  id: string
+  action: string
+  target: string
+  detail: string
+  createdAt: string
+}
+
+/** One bug, however often it happened. */
+export interface AdminError {
+  id: string
+  source: 'browser' | 'server'
+  message: string
+  stack: string
+  place: string
+  browser: string
+  version: string
+  count: number
+  status: 'open' | 'fixed'
+  cameBack: boolean
+  firstSeenAt: string
+  lastSeenAt: string
 }

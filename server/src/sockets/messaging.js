@@ -1,5 +1,7 @@
 import { findPeerId, listPeerIds } from '../services/conversations.js'
 import { confirmReceived, createMessage, markRead, nextTimestamp } from '../services/messages.js'
+import { reportServerError } from '../services/errors.js'
+import { forgetBeat, recordActivity, recordSentMessage } from '../services/usage.js'
 import { createSpeedLimit } from '../utils/speedLimit.js'
 import { hasNullCharacter } from '../utils/text.js'
 
@@ -24,7 +26,7 @@ export function installMessaging(io, onlineUsers) {
       try {
         await handler(payload !== null && typeof payload === 'object' ? payload : {}, reply)
       } catch (error) {
-        console.error(`[NovaChat] ${event} failed:`, error)
+        reportServerError(event, error)
         reply({ error: 'Something went wrong. Please try again.' })
       }
     })
@@ -41,6 +43,7 @@ export function installMessaging(io, onlineUsers) {
       const result = await createMessage({ id, conversationId, senderId: userId, peerId, content, createdAt })
       if (result.message) io.to(`user:${userId}`).to(`user:${peerId}`).emit('message:new', result.message)
       reply(result)
+      if (result.message && !result.repeated) await recordSentMessage(userId)
     })
 
     // This device has saved the messages. The server deletes its copies and the sender sees two ticks.
@@ -71,13 +74,20 @@ export function installMessaging(io, onlineUsers) {
       if (peerId) io.to(`user:${peerId}`).emit('typing:update', { conversationId, userId, typing: Boolean(payload.typing) })
     })
 
-    const logPresenceError = error => console.error('[NovaChat] Presence update failed:', error)
+    // The open app says about once a minute that someone is looking at it, and how much chat history it keeps.
+    on('app:active', async payload => {
+      const amount = value => Number.isSafeInteger(value) && value >= 0 ? Math.min(value, 1e12) : 0
+      if (maySendSignal(userId)) await recordActivity(userId, { chatBytes: amount(payload.chatBytes), chatMessages: amount(payload.chatMessages) })
+    })
+
+    const logPresenceError = error => reportServerError('presence', error)
 
     socket.on('disconnect', reason => {
       const sockets = onlineUsers.get(userId)
       sockets?.delete(socket.id)
       if (sockets?.size !== 0) return
       onlineUsers.delete(userId)
+      forgetBeat(userId)
       if (reason !== 'server shutting down') announcePresence(userId, false).catch(logPresenceError)
     })
 

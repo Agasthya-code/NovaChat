@@ -1,13 +1,15 @@
 import { useState, type FormEvent } from 'react'
 import { Check, ChevronRight, Eye, EyeOff, Sparkles } from 'lucide-react'
 import { api } from '../services/api'
-import type { AuthResponse } from '../services/types'
+import type { AuthResponse, SiteSettings } from '../services/types'
+import { Modal } from './Modal'
+import { PrivacyNote } from './PrivacyNote'
 import { useServerWaking } from '../hooks/useServerWaking'
 
 type Mode = 'login' | 'register'
 type LoginStep = 'email' | 'password'
 
-export function AuthScreen({ onAuthenticated }: { onAuthenticated: (data: AuthResponse) => void }) {
+export function AuthScreen({ site, onAuthenticated }: { site: SiteSettings; onAuthenticated: (data: AuthResponse) => void }) {
   const [mode, setMode] = useState<Mode>('login')
   const [step, setStep] = useState<LoginStep>('email')
   const [name, setName] = useState('')
@@ -18,6 +20,7 @@ export function AuthScreen({ onAuthenticated }: { onAuthenticated: (data: AuthRe
   const [showPassword, setShowPassword] = useState(false)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [privacyOpen, setPrivacyOpen] = useState(false)
   const waking = useServerWaking()
 
   const registering = mode === 'register'
@@ -108,16 +111,20 @@ export function AuthScreen({ onAuthenticated }: { onAuthenticated: (data: AuthRe
           </>}
 
           {waking && <div className="auth-waking" role="status">The NovaChat server is waking up. This can take about a minute.</div>}
+          {site.paused && <div className="auth-waking" role="status">NovaChat is paused for the moment. Please come back later.</div>}
+          {registering && !site.signupsOpen && <div className="auth-waking" role="status">New accounts are closed at the moment.</div>}
           {error && <div className="auth-error" role="alert">{error}</div>}
-          <button className="primary-button auth-submit" type="submit" disabled={busy}>{buttonText} <ChevronRight size={16} /></button>
+          <button className="primary-button auth-submit" type="submit" disabled={busy || (registering && !site.signupsOpen)}>{buttonText} <ChevronRight size={16} /></button>
         </form>
 
         <div className="auth-switch">
           {registering ? 'Already have an account?' : 'New to NovaChat?'}{' '}
           <button type="button" onClick={switchMode}>{registering ? 'Sign in' : 'Create an account'}</button>
         </div>
-        <div className="auth-privacy"><Check size={14} /> Open to everyone. Each chat stays private to its two people.</div>
+        <div className="auth-privacy"><Check size={14} /> Open to everyone. Your chats stay between two people.</div>
+        <div className="auth-switch"><button type="button" onClick={() => setPrivacyOpen(true)}>What NovaChat stores about you</button></div>
       </section>
+      {privacyOpen && <Modal title="Privacy" className="wide" onClose={() => setPrivacyOpen(false)}><PrivacyNote /></Modal>}
     </main>
   )
 }

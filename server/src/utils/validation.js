@@ -1,6 +1,8 @@
 import { hasNullCharacter } from './text.js'
 
 export const asText = value => typeof value === 'string' ? value.trim() : ''
+/** Spaces are allowed in a password, so they are not removed. */
+export const asPassword = value => typeof value === 'string' ? value : ''
 
 /** Each check returns an error message, or '' when the value is fine. */
 export function nameError(name) {

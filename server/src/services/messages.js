@@ -1,6 +1,7 @@
 import { isDuplicate } from '../config/database.js'
 import { Conversation } from '../models/Conversation.js'
 import { Message } from '../models/Message.js'
+import { proofFor } from './messageProof.js'
 
 /** Stops one person from filling the database while the other is away. */
 const MAX_WAITING = 500
@@ -14,7 +15,10 @@ export function nextTimestamp() {
   return new Date(lastTime)
 }
 
-const toClient = ({ _id, conversationId, senderId, content, createdAt }) => ({ id: _id, conversationId, senderId, content, createdAt })
+function toClient({ _id, conversationId, senderId, content, createdAt }) {
+  const message = { id: _id, conversationId, senderId, content, createdAt }
+  return { ...message, proof: proofFor(message) }
+}
 
 /**
  * Keeps a message until the other person's device has it. The id comes from the
@@ -30,7 +34,7 @@ export async function createMessage({ id, conversationId, senderId, peerId, cont
   } catch (error) {
     if (!isDuplicate(error)) throw error
     const existing = await Message.findOne({ _id: id, conversationId, senderId }).lean()
-    return existing ? { message: toClient(existing) } : { error: 'The message was not sent. Try again.' }
+    return existing ? { message: toClient(existing), repeated: true } : { error: 'The message was not sent. Try again.' }
   }
 }
 

@@ -1006,6 +1006,21 @@ textarea::placeholder { color: var(--muted); opacity: 1; }
 .choices input,
 .check input { width: 17px; height: 17px; margin: 0; accent-color: var(--accent); }
 
+.evidence-list { max-height: min(300px, 38dvh); overflow: auto; padding: 4px 12px 11px; border: 1px solid var(--line); border-radius: 12px; }
+.evidence-list label { display: flex; align-items: flex-start; gap: 9px; margin-top: 10px; font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; }
+.evidence-list input { flex: 0 0 auto; width: 17px; height: 17px; margin: 1px 0 0; accent-color: var(--accent); }
+.evidence-list time { display: block; color: var(--muted); font-size: 11px; }
+.permission-answers { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 10px; margin-top: 18px; }
+
+.privacy-note { color: var(--sub); font-size: 14px; line-height: 1.55; }
+.privacy-note h3 { margin: 16px 0 5px; color: var(--text); font: 700 14px Manrope, sans-serif; }
+.modal .privacy-note p { margin: 0; color: var(--sub); }
+.privacy-note ul { margin: 0; padding-left: 19px; }
+
+.ask { max-width: 420px; margin-top: 26px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 14px; }
+.welcome .ask p { margin: 0 0 11px; font-size: 13px; line-height: 1.5; }
+.ask .small-button { margin: 0 4px; }
+
 /* ---------- 7. Sign-in ---------- */
 .auth-screen {
   position: relative;
@@ -1137,6 +1152,31 @@ textarea::placeholder { color: var(--muted); opacity: 1; }
 
 .auth-loading p { margin: 0; }
 .auth-loading-actions { display: flex; align-items: center; gap: 10px; }
+
+/* The owner's message to everyone. It floats, so it moves nothing. */
+.announcement {
+  position: fixed;
+  top: 10px;
+  left: 50%;
+  z-index: 8;
+  width: max-content;
+  max-width: min(560px, calc(100vw - 20px));
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 8px 7px 14px;
+  border: 1px solid var(--accent-line);
+  border-radius: 14px;
+  background: var(--glass-solid);
+  color: var(--text);
+  box-shadow: var(--shadow);
+  font-size: 13px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  transform: translateX(-50%);
+}
+
+.announcement svg { flex: 0 0 auto; }
 
 @keyframes appear {
   from { opacity: 0; }

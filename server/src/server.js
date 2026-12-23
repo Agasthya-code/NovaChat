@@ -6,13 +6,14 @@ import { fileURLToPath } from 'node:url'
 const here = dirname(fileURLToPath(import.meta.url))
 dotenv.config({ path: resolve(here, '../.env') })
 
-const [expressModule, corsModule, httpModule, socketModule, authModule, userModule, conversationModule, middlewareModule, messagingModule, databaseModule, errorsModule, helmetModule, reportModule, adminModule, messageModule, envModule] = await Promise.all([
+const [expressModule, corsModule, httpModule, socketModule, authModule, userModule, conversationModule, middlewareModule, messagingModule, databaseModule, errorsModule, helmetModule, reportModule, adminModule, messageModule, envModule, siteModule, errorRouteModule, errorServiceModule] = await Promise.all([
   import('express'), import('cors'), import('node:http'), import('socket.io'),
   import('./routes/auth.js'), import('./routes/users.js'), import('./routes/conversations.js'),
   import('./middleware/auth.js'), import('./sockets/messaging.js'), import('./config/database.js'),
   import('./middleware/errors.js'), import('helmet'),
   import('./routes/reports.js'), import('./routes/admin.js'),
-  import('./routes/messages.js'), import('./config/env.js'),
+  import('./routes/messages.js'), import('./config/env.js'), import('./routes/site.js'),
+  import('./routes/errors.js'), import('./services/errors.js'),
 ])
 
 const express = expressModule.default
@@ -46,11 +47,15 @@ app.set('io', io)
 app.set('onlineUsers', onlineUsers)
 app.use(helmetModule.default()) // secure HTTP headers
 app.use(cors({ origin: checkOrigin, maxAge: 3600 }))
+// A report can hold 50 messages, which need more room than anything else does.
+app.use('/api/reports', express.json({ limit: '1mb' }))
 app.use(express.json({ limit: '16kb' }))
 // Without a JSON body Express leaves req.body undefined. An empty object lets each
 // route's own checks answer 400.
 app.use((req, _res, next) => { req.body ??= {}; next() })
 app.get('/api/health', (_req, res) => res.json({ status: 'ok', service: 'novachat-api' }))
+app.use('/api/site', siteModule.default)
+app.use('/api/errors', errorRouteModule.default)
 app.use('/api/auth', authModule.default)
 app.use('/api/users', userModule.default)
 app.use('/api/conversations', conversationModule.default)
@@ -81,4 +86,10 @@ function shutDown() {
   setTimeout(() => process.exit(1), 5000).unref()
   io.close(async () => { await databaseModule.closeDatabase(); process.exit(0) })
 }
+// A mistake that no request caught. Node stops by default, and the hosting service starts it again.
+// This does the same, but files the error first.
+process.on('uncaughtException', error => {
+  errorServiceModule.reportServerError('server', error)
+  setTimeout(() => process.exit(1), 1000)
+})
 for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, shutDown)
