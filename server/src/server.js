@@ -6,12 +6,13 @@ import { fileURLToPath } from 'node:url'
 const here = dirname(fileURLToPath(import.meta.url))
 dotenv.config({ path: resolve(here, '../.env') })
 
-const [expressModule, corsModule, httpModule, socketModule, authModule, userModule, conversationModule, middlewareModule, messagingModule, databaseModule, errorsModule, helmetModule, reportModule, adminModule] = await Promise.all([
+const [expressModule, corsModule, httpModule, socketModule, authModule, userModule, conversationModule, middlewareModule, messagingModule, databaseModule, errorsModule, helmetModule, reportModule, adminModule, messageModule, envModule] = await Promise.all([
   import('express'), import('cors'), import('node:http'), import('socket.io'),
   import('./routes/auth.js'), import('./routes/users.js'), import('./routes/conversations.js'),
   import('./middleware/auth.js'), import('./sockets/messaging.js'), import('./config/database.js'),
   import('./middleware/errors.js'), import('helmet'),
   import('./routes/reports.js'), import('./routes/admin.js'),
+  import('./routes/messages.js'), import('./config/env.js'),
 ])
 
 const express = expressModule.default
@@ -46,6 +47,7 @@ app.get('/api/health', (_req, res) => res.json({ status: 'ok', service: 'novacha
 app.use('/api/auth', authModule.default)
 app.use('/api/users', userModule.default)
 app.use('/api/conversations', conversationModule.default)
+app.use('/api/messages', messageModule.default)
 app.use('/api/reports', reportModule.default)
 app.use('/api/admin', adminModule.default)
 app.use(errorsModule.handleErrors)
@@ -59,11 +61,17 @@ httpServer.on('error', error => {
   else console.error('[NovaChat] Server startup error:', error)
   process.exit(1)
 })
-httpServer.listen(port, host, () => console.log(`[NovaChat] API and Socket.IO listening at http://${host}:${port}; SQLite initialized.`))
+try {
+  await databaseModule.connectDatabase(envModule.mongoUri)
+} catch (error) {
+  console.error(databaseModule.explainConnectionError(error))
+  process.exit(1)
+}
+httpServer.listen(port, host, () => console.log(`[NovaChat] API and Socket.IO listening at http://${host}:${port}; MongoDB connected.`))
 
 // io.close() also disconnects open sockets. httpServer.close() alone would wait for them forever.
 function shutDown() {
   setTimeout(() => process.exit(1), 5000).unref()
-  io.close(() => { databaseModule.db.close(); process.exit(0) })
+  io.close(async () => { await databaseModule.closeDatabase(); process.exit(0) })
 }
 for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, shutDown)

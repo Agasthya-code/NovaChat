@@ -1,71 +1,78 @@
-import { randomUUID } from 'node:crypto'
-import { db } from '../config/database.js'
+import { isDuplicate } from '../config/database.js'
+import { Conversation } from '../models/Conversation.js'
+import { Message } from '../models/Message.js'
 
-const MESSAGE_COLUMNS = `id, conversation_id AS conversationId, sender_id AS senderId, content,
-  created_at AS createdAt, delivered_at AS deliveredAt, read_at AS readAt`
+/** Stops one person from filling the database while the other is away. */
+const MAX_WAITING = 500
+const PAGE_SIZE = 100
 
 // Two messages can arrive in the same millisecond. Giving each a later time than
 // the one before keeps them in the order they were sent.
 let lastTime = 0
-function nextTimestamp() {
+export function nextTimestamp() {
   lastTime = Math.max(Date.now(), lastTime + 1)
-  return new Date(lastTime).toISOString()
+  return new Date(lastTime)
 }
 
-/** The other person in a conversation, or undefined. */
-export function findPeerId(conversationId, userId) {
-  return db.prepare('SELECT user_id AS id FROM conversation_participants WHERE conversation_id = ? AND user_id != ?').get(conversationId, userId)?.id
+const toClient = ({ _id, conversationId, senderId, content, createdAt }) => ({ id: _id, conversationId, senderId, content, createdAt })
+
+/**
+ * Keeps a message until the other person's device has it. The id comes from the
+ * sender's device, so sending the same message again cannot create a second one.
+ */
+export async function createMessage({ id, conversationId, senderId, peerId, content, createdAt }) {
+  if (await Message.countDocuments({ waitingFor: peerId, conversationId }, { limit: MAX_WAITING }) >= MAX_WAITING) {
+    return { error: 'Too many messages are waiting for this person. Try again after they come online.' }
+  }
+  try {
+    const message = await Message.create({ _id: id, conversationId, senderId, content, createdAt, waitingFor: [peerId] })
+    return { message: toClient(message) }
+  } catch (error) {
+    if (!isDuplicate(error)) throw error
+    const existing = await Message.findOne({ _id: id, conversationId, senderId }).lean()
+    return existing ? { message: toClient(existing) } : { error: 'The message was not sent. Try again.' }
+  }
 }
 
-/** Everyone who shares a chat with this user. */
-export function listPeerIds(userId) {
-  return db.prepare(`SELECT DISTINCT peer.user_id AS id FROM conversation_participants mine
-    JOIN conversation_participants peer ON peer.conversation_id = mine.conversation_id AND peer.user_id != mine.user_id
-    WHERE mine.user_id = ?`).all(userId).map(row => row.id)
+/** The oldest messages that have not reached this user's device yet. */
+export async function listWaiting(userId) {
+  const messages = await Message.find({ waitingFor: userId }).sort({ createdAt: 1, _id: 1 }).limit(PAGE_SIZE + 1).lean()
+  return { messages: messages.slice(0, PAGE_SIZE).map(toClient), hasMore: messages.length > PAGE_SIZE }
 }
 
-export function createMessage({ conversationId, senderId, content, delivered }) {
-  const createdAt = nextTimestamp()
-  const message = { id: randomUUID(), conversationId, senderId, content, createdAt, deliveredAt: delivered ? createdAt : null, readAt: null }
-  db.prepare('INSERT INTO messages (id, conversation_id, sender_id, content, created_at, delivered_at) VALUES (?, ?, ?, ?, ?, ?)')
-    .run(message.id, conversationId, senderId, content, createdAt, message.deliveredAt)
-  return message
+/** Raises one of a member's two times. Returns false when it was already that late. */
+async function raise(conversationId, userId, field, time) {
+  const { modifiedCount } = await Conversation.updateOne(
+    { _id: conversationId, members: { $elemMatch: { userId, [field]: { $lt: time } } } },
+    { $set: { [`members.$.${field}`]: time } },
+  )
+  return modifiedCount > 0
 }
 
 /**
- * One page of messages, oldest first. `before` is the id of the oldest message
- * the client already has. Returns null when that id is not in this conversation.
+ * The user's device has saved these messages, so the server's copies are deleted.
+ * Returns the ticks to send: one for each chat with messages from the other person.
  */
-export function listMessages(conversationId, { limit, before }) {
-  let older = ''
-  const values = [conversationId]
-  if (before) {
-    const cursor = db.prepare('SELECT created_at AS createdAt, id FROM messages WHERE id = ? AND conversation_id = ?').get(before, conversationId)
-    if (!cursor) return null
-    older = 'AND (created_at, id) < (?, ?)'
-    values.push(cursor.createdAt, cursor.id)
+export async function confirmReceived(userId, ids) {
+  const messages = await Message.find({ _id: { $in: ids }, waitingFor: userId }, 'conversationId senderId createdAt').lean()
+  if (!messages.length) return []
+  const found = messages.map(message => message._id)
+  const latest = new Map()
+  for (const { conversationId, senderId, createdAt } of messages) {
+    if (senderId !== userId && !(latest.get(conversationId)?.at > createdAt)) latest.set(conversationId, { senderId, at: createdAt })
   }
-  // Ask for one extra row: if it exists, there are more messages to load.
-  const rows = db.prepare(`SELECT ${MESSAGE_COLUMNS} FROM messages WHERE conversation_id = ? ${older} ORDER BY created_at DESC, id DESC LIMIT ?`).all(...values, limit + 1)
-  return { messages: rows.slice(0, limit).reverse(), hasMore: rows.length > limit }
+  const ticks = []
+  for (const [conversationId, { senderId, at }] of latest) {
+    if (await raise(conversationId, userId, 'deliveredUpTo', at)) ticks.push({ conversationId, senderId, at })
+  }
+  // Imported messages wait for both people. Others are deleted at once.
+  const { deletedCount } = await Message.deleteMany({ _id: { $in: found }, waitingFor: [userId] })
+  if (deletedCount < found.length) {
+    await Message.updateMany({ _id: { $in: found } }, { $pull: { waitingFor: userId } })
+    await Message.deleteMany({ _id: { $in: found }, waitingFor: { $size: 0 } })
+  }
+  return ticks
 }
 
-/** Marks everything this user received in a conversation as read, and tells the sender. */
-export function markRead(io, conversationId, userId) {
-  const at = new Date().toISOString()
-  const { changes } = db.prepare(`UPDATE messages SET read_at = ?, delivered_at = COALESCE(delivered_at, ?)
-    WHERE conversation_id = ? AND sender_id != ? AND read_at IS NULL`).run(at, at, conversationId, userId)
-  if (changes) io.to(`user:${findPeerId(conversationId, userId)}`).emit('message:status', { conversationId, status: 'read', at })
-  return { updated: changes, readAt: at }
-}
-
-/** Marks messages that waited while this user was offline as delivered, and tells each sender. */
-export function markWaitingDelivered(io, userId) {
-  const at = new Date().toISOString()
-  const rows = db.prepare(`UPDATE messages SET delivered_at = ?
-    WHERE delivered_at IS NULL AND sender_id != ?
-      AND conversation_id IN (SELECT conversation_id FROM conversation_participants WHERE user_id = ?)
-    RETURNING conversation_id AS conversationId, sender_id AS senderId`).all(at, userId, userId)
-  const senders = new Map(rows.map(row => [row.conversationId, row.senderId]))
-  for (const [conversationId, senderId] of senders) io.to(`user:${senderId}`).emit('message:status', { conversationId, status: 'delivered', at })
-}
+/** Marks everything up to a time as read. */
+export const markRead = (conversationId, userId, upTo) => raise(conversationId, userId, 'readUpTo', upTo)

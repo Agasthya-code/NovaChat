@@ -1,33 +1,42 @@
 import { randomUUID } from 'node:crypto'
-import { db } from '../config/database.js'
-
-const OWN_COLUMNS = 'id, name, username, email, avatar, bio, role, created_at AS createdAt'
+import { isDuplicate } from '../config/database.js'
+import { User } from '../models/User.js'
 
 const initialsOf = name => name.split(/\s+/).map(part => [...part][0]).slice(0, 2).join('').toUpperCase()
 
+/** What other people may see. */
+export const PUBLIC_FIELDS = 'name username avatar bio'
+export const publicUser = ({ _id, name, username, avatar, bio }) => ({ id: _id, name, username, avatar, bio })
+
 /** What is needed to decide whether a token is still good. */
-export function findSession(id) {
-  return db.prepare('SELECT id, role, suspended_at AS suspendedAt, token_version AS tokenVersion FROM users WHERE id = ?').get(id)
+export async function findSession(id) {
+  const user = await User.findById(id, 'role suspendedAt tokenVersion').lean()
+  return user && { id: user._id, role: user.role, suspendedAt: user.suspendedAt, tokenVersion: user.tokenVersion }
 }
 
 /** The account as its owner sees it. Never includes the password hash. */
-export function findOwnProfile(id) {
-  return db.prepare(`SELECT ${OWN_COLUMNS} FROM users WHERE id = ?`).get(id)
+export async function findOwnProfile(id) {
+  const user = await User.findById(id, `${PUBLIC_FIELDS} email role createdAt`).lean()
+  return user && { ...publicUser(user), email: user.email, role: user.role, createdAt: user.createdAt }
 }
 
-export function findCredentials(column, value) {
-  if (!['id', 'email'].includes(column)) throw new Error('Unsupported column')
-  return db.prepare(`SELECT id, password_hash AS passwordHash, suspended_at AS suspendedAt, token_version AS tokenVersion FROM users WHERE ${column} = ? COLLATE NOCASE`).get(value)
+export async function findCredentials(field, value) {
+  if (!['_id', 'email'].includes(field)) throw new Error('Unsupported field')
+  const user = await User.findOne({ [field]: value }, 'passwordHash suspendedAt').lean()
+  return user && { id: user._id, passwordHash: user.passwordHash, suspendedAt: user.suspendedAt }
 }
 
-const isDuplicate = error => error.code === 'SQLITE_CONSTRAINT_UNIQUE'
+/** 'email', 'username', or '' when both are free. */
+export async function findTaken(email, username) {
+  const user = await User.findOne({ $or: [{ email }, { username }] }, 'email').lean()
+  return !user ? '' : user.email === email ? 'email' : 'username'
+}
 
 /** Returns the new id, or null when the email or username is taken. */
-export function createUser({ name, username, email, passwordHash }) {
-  const id = randomUUID()
+export async function createUser({ name, username, email, passwordHash }) {
   try {
-    db.prepare('INSERT INTO users (id, name, username, email, password_hash, avatar) VALUES (?, ?, ?, ?, ?, ?)').run(id, name, username, email, passwordHash, initialsOf(name))
-    return id
+    const user = await User.create({ _id: randomUUID(), name, username, email, passwordHash, avatar: initialsOf(name) })
+    return user._id
   } catch (error) {
     if (isDuplicate(error)) return null
     throw error
@@ -35,9 +44,9 @@ export function createUser({ name, username, email, passwordHash }) {
 }
 
 /** Returns false when the username is taken. */
-export function updateProfile(id, { name, username, bio }) {
+export async function updateProfile(id, { name, username, bio }) {
   try {
-    db.prepare('UPDATE users SET name = ?, username = ?, bio = ?, avatar = ? WHERE id = ?').run(name, username, bio, initialsOf(name), id)
+    await User.updateOne({ _id: id }, { name, username, bio, avatar: initialsOf(name) })
     return true
   } catch (error) {
     if (isDuplicate(error)) return false
@@ -46,15 +55,16 @@ export function updateProfile(id, { name, username, bio }) {
 }
 
 /** Also ends every existing session, by raising the token version. */
-export function changePassword(id, passwordHash) {
-  db.prepare('UPDATE users SET password_hash = ?, token_version = token_version + 1 WHERE id = ?').run(passwordHash, id)
+export async function changePassword(id, passwordHash) {
+  await User.updateOne({ _id: id }, { $set: { passwordHash }, $inc: { tokenVersion: 1 } })
 }
 
-export function countActivity(id) {
-  return db.prepare(`SELECT COUNT(DISTINCT p.conversation_id) AS chats,
-      COUNT(CASE WHEN m.sender_id = p.user_id THEN 1 END) AS sent,
-      COUNT(CASE WHEN m.sender_id != p.user_id THEN 1 END) AS received,
-      COUNT(CASE WHEN m.sender_id != p.user_id AND m.read_at IS NULL THEN 1 END) AS unread
-    FROM conversation_participants p LEFT JOIN messages m ON m.conversation_id = p.conversation_id
-    WHERE p.user_id = ?`).get(id)
+/** Matches text anywhere in a field, ignoring case. Special characters are escaped, so they are plain text. */
+export const contains = text => new RegExp(text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i')
+
+export async function searchUsers(query, exceptId) {
+  const match = contains(query)
+  const users = await User.find({ _id: { $ne: exceptId }, suspendedAt: null, $or: [{ username: match }, { name: match }] }, 'name username avatar')
+    .sort({ username: 1 }).limit(20).lean()
+  return users.map(({ _id, name, username, avatar }) => ({ id: _id, name, username, avatar }))
 }

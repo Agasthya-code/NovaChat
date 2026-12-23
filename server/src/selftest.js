@@ -1,22 +1,27 @@
 import { randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
-import { existsSync, unlinkSync } from 'node:fs'
+import { readFileSync, unlinkSync } from 'node:fs'
 import { createServer as createNetServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import Database from 'better-sqlite3'
+import { MongoMemoryServer } from 'mongodb-memory-server-core'
+import mongoose from 'mongoose'
 import { io as createSocket } from 'socket.io-client'
+import { MONGO_VERSION } from './config/localMongo.js'
+import { Conversation } from './models/Conversation.js'
+import { Message } from './models/Message.js'
+import { User } from './models/User.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const suffix = randomUUID().slice(0, 8)
 const password = `T-${randomUUID()}-aA9!`
-const testDbPath = join(tmpdir(), `novachat-selftest-${suffix}.sqlite`)
 const oldDbPath = join(tmpdir(), `novachat-selftest-${suffix}-old.sqlite`)
-const oldBackupPath = oldDbPath.replace('.sqlite', '.before-profiles.sqlite')
 const clients = []
 const processes = []
+let mongo
 
 async function freePort() {
   const listener = createNetServer()
@@ -81,23 +86,31 @@ async function collect(socket, event, milliseconds) {
   return events
 }
 
+/** Sends a message the way the app does: with an id made on the sender's device. */
+const sendMessage = (socket, conversationId, content, id = randomUUID()) => emitWithReply(socket, 'message:send', { id, conversationId, content })
+const confirmReceived = (socket, ...ids) => emitWithReply(socket, 'message:received', { ids })
+
 async function runServerOnce(env) {
-  const child = spawn(process.execPath, ['src/server.js'], { cwd: resolve(here, '..'), stdio: 'ignore', env: { ...process.env, DB_PATH: testDbPath, HOST: '127.0.0.1', ...env } })
+  const child = spawn(process.execPath, ['src/server.js'], { cwd: resolve(here, '..'), stdio: 'ignore', env: { ...process.env, MONGODB_URI: mongo.getUri('selftest'), HOST: '127.0.0.1', ...env } })
   processes.push(child)
   return Promise.race([new Promise(done => child.once('exit', done)), delay(8000).then(() => 'still running')])
 }
 
 try {
+  mongo = await MongoMemoryServer.create({ binary: { version: MONGO_VERSION }, instance: { launchTimeout: 60_000 } })
+  await mongoose.connect(mongo.getUri('selftest'))
+
   for (const JWT_SECRET of ['', 'dev-only-change-me', 'replace-with-a-long-random-secret']) {
     const exitCode = await runServerOnce({ JWT_SECRET, PORT: String(await freePort()) })
     check(exitCode === 1, `The server must refuse to start with JWT_SECRET "${JWT_SECRET}", got ${exitCode}`)
   }
+  check(await runServerOnce({ JWT_SECRET: randomUUID(), MONGODB_URI: '', PORT: String(await freePort()) }) === 1, 'The server must refuse to start without MONGODB_URI')
 
   const backendPort = await freePort()
   const frontendPort = await freePort()
   const backendUrl = `http://127.0.0.1:${backendPort}`
   const clientUrl = `http://127.0.0.1:${frontendPort}`
-  const serverProcess = spawn(process.execPath, ['src/server.js'], { cwd: resolve(here, '..'), stdio: 'inherit', env: { ...process.env, PORT: String(backendPort), HOST: '127.0.0.1', DB_PATH: testDbPath, JWT_SECRET: randomUUID() } })
+  const serverProcess = spawn(process.execPath, ['src/server.js'], { cwd: resolve(here, '..'), stdio: 'inherit', env: { ...process.env, PORT: String(backendPort), HOST: '127.0.0.1', MONGODB_URI: mongo.getUri('selftest'), JWT_SECRET: randomUUID() } })
   processes.push(serverProcess)
   const healthResponse = await waitForHttp(`${backendUrl}/api/health`, serverProcess, 'API server')
   const health = await healthResponse.json()
@@ -115,9 +128,7 @@ try {
   const a = await request(clientUrl, '/api/auth/register', { method: 'POST', body: JSON.stringify({ name: 'Test User A', username: `usera_${suffix}`, email: `usera-${suffix}@test.invalid`, password }) })
   const b = await request(clientUrl, '/api/auth/register', { method: 'POST', body: JSON.stringify({ name: 'Test User B', username: `userb_${suffix}`, email: `userb-${suffix}@test.invalid`, password }) })
   if (a.user.password_hash || a.user.passwordHash) throw new Error('Registration response exposed a password hash')
-  const testDb = new Database(testDbPath, { readonly: true })
-  const storedHash = testDb.prepare('SELECT password_hash AS passwordHash FROM users WHERE id = ?').get(a.user.id)?.passwordHash
-  testDb.close()
+  const { passwordHash: storedHash } = await User.findById(a.user.id).lean()
   if (!storedHash?.startsWith('$2') || storedHash === password) throw new Error('The password was not stored as a bcrypt hash')
 
   const duplicate = await fetch(`${clientUrl}/api/auth/register`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: 'Duplicate User', username: `other_${suffix}`, email: `usera-${suffix}@test.invalid`, password }) })
@@ -127,27 +138,53 @@ try {
 
   const search = await request(clientUrl, `/api/users/search?q=userb_${suffix}`, { token: a.token })
   if (!search.users.some(person => person.id === b.user.id) || search.users.some(person => person.id === a.user.id)) throw new Error('Account search did not return only the other account')
-  const created = await request(clientUrl, '/api/conversations', { method: 'POST', token: a.token, body: JSON.stringify({ userId: b.user.id }) })
-  const conversationId = created.conversation.id
+
+  // Chat requests: nothing can be written before the other person accepts.
+  const c = await request(clientUrl, '/api/auth/register', { method: 'POST', body: JSON.stringify({ name: 'Test User C', username: `userc_${suffix}`, email: `userc-${suffix}@test.invalid`, password }) })
+  const askChat = (token, userId) => rawRequest(backendUrl, '/api/conversations', { method: 'POST', token, body: JSON.stringify({ userId }) })
+  const acceptChat = (token, id) => rawRequest(backendUrl, `/api/conversations/${id}/accept`, { method: 'POST', token })
+  const closeChat = (token, id) => rawRequest(backendUrl, `/api/conversations/${id}`, { method: 'DELETE', token })
+  const chatWith = async (token, userId) => (await request(backendUrl, '/api/conversations', { token })).conversations.find(item => item.user.id === userId)
   const socketA = await connect(clientUrl, a.token)
   const socketB = await connect(clientUrl, b.token)
+  const socketC = await connect(clientUrl, c.token)
+  const requestAtB = waitFor(socketB, 'conversations:changed')
+  const asked = await askChat(a.token, b.user.id)
+  check(asked.status === 201 && asked.body.status === 'pending', 'The chat request was not sent')
+  await requestAtB
+  const requestSeenByB = await chatWith(b.token, a.user.id)
+  const conversationId = requestSeenByB.id
+  check(requestSeenByB.status === 'pending' && !requestSeenByB.requestedByMe && !('online' in requestSeenByB.user) && !('bio' in requestSeenByB.user), 'The request looked wrong, or showed more than a name')
+  check((await sendMessage(socketA, conversationId, 'too early')).error && (await sendMessage(socketB, conversationId, 'too early')).error, 'A message went through before the request was accepted')
+  check((await acceptChat(a.token, conversationId)).status === 404 && (await acceptChat(c.token, conversationId)).status === 404, 'Someone else than the receiver could accept the request')
+  check((await closeChat(c.token, conversationId)).status === 404, 'A stranger could close the request')
+  check((await askChat(a.token, b.user.id)).body.status === 'pending' && await Conversation.countDocuments() === 1, 'Asking twice made a second request')
+  const acceptedAtA = waitFor(socketA, 'conversations:changed')
+  check((await acceptChat(b.token, conversationId)).status === 200, 'The request could not be accepted')
+  await acceptedAtA
+  check((await chatWith(a.token, b.user.id)).user.online === true, 'An accepted chat does not show online status')
 
-  const receivedByA = waitFor(socketA, 'message:new', message => message.conversationId === conversationId && message.senderId === a.user.id)
-  const receivedByB = waitFor(socketB, 'message:new', message => message.conversationId === conversationId && message.senderId === a.user.id)
-  await new Promise((resolveAck, reject) => socketA.emit('message:send', { conversationId, content: 'Hello from account A', senderId: b.user.id }, result => result?.error ? reject(new Error(result.error)) : resolveAck(result)))
-  const firstAtA = await receivedByA
-  const firstAtB = await receivedByB
-  if (firstAtA.id !== firstAtB.id) throw new Error('The two sockets received different message IDs')
-
-  const readReceipt = waitFor(socketA, 'message:status', status => status.conversationId === conversationId && status.status === 'read')
-  socketB.emit('message:read', { conversationId })
-  await readReceipt
-  const replyAtA = waitFor(socketA, 'message:new', message => message.conversationId === conversationId && message.senderId === b.user.id)
-  const sentReply = await new Promise((resolveAck, reject) => socketB.emit('message:send', { conversationId, content: 'Hello back from account B' }, result => result?.error ? reject(new Error(result.error)) : resolveAck(result)))
-  await replyAtA
-  await request(clientUrl, `/api/conversations/${conversationId}/read`, { method: 'POST', token: a.token })
-  const history = await request(clientUrl, `/api/conversations/${conversationId}/messages`, { token: login.token })
-  if (history.messages.length !== 2 || history.messages[1].id !== sentReply.message.id) throw new Error('Conversation history did not persist after re-authentication')
+  // A message stays on the server only until the other device has saved it.
+  const receivedByA = waitFor(socketA, 'message:new', message => message.senderId === a.user.id)
+  const receivedByB = waitFor(socketB, 'message:new', message => message.senderId === a.user.id)
+  const firstId = randomUUID()
+  check((await emitWithReply(socketA, 'message:send', { id: firstId, conversationId, content: 'Hello from account A', senderId: b.user.id })).message, 'The message was not accepted')
+  check((await receivedByA).id === firstId && (await receivedByB).id === firstId, 'The two sockets received different message IDs')
+  check((await sendMessage(socketA, conversationId, 'Hello from account A', firstId)).message?.id === firstId && await Message.countDocuments() === 1, 'Sending the same message again made a second one')
+  check((await sendMessage(socketB, conversationId, 'not mine', firstId)).error, 'An id that belongs to another message was accepted')
+  await confirmReceived(socketC, firstId)
+  await confirmReceived(socketA, firstId)
+  check(await Message.countDocuments() === 1, 'Someone else than the receiver could delete a waiting message')
+  const deliveredAtA = waitFor(socketA, 'message:status', status => status.conversationId === conversationId && status.deliveredUpTo)
+  await confirmReceived(socketB, firstId)
+  check((await deliveredAtA).userId === b.user.id && await Message.countDocuments() === 0, 'A delivered message stayed on the server')
+  const readAtA = waitFor(socketA, 'message:status', status => status.conversationId === conversationId && status.readUpTo)
+  socketB.emit('message:read', { conversationId, upTo: (await receivedByB).createdAt })
+  check((await readAtA).readUpTo === (await receivedByB).createdAt, 'The read time is wrong')
+  check((await chatWith(a.token, b.user.id)).peerReadUpTo === (await receivedByB).createdAt, 'The read time was not kept for later')
+  const replyAtA = waitFor(socketA, 'message:new', message => message.senderId === b.user.id)
+  await sendMessage(socketB, conversationId, 'Hello back from account B')
+  await confirmReceived(socketA, (await replyAtA).id)
 
   // Bad input gets a 400, never a 500.
   for (const [label, path, options] of [
@@ -158,7 +195,8 @@ try {
     ['no body on new conversation', '/api/conversations', { method: 'POST', token: a.token }],
     ['a null character in the email', '/api/auth/register', { method: 'POST', body: JSON.stringify({ name: 'Null', username: `null_${suffix}`, email: `a\u0000${suffix}@test.invalid`, password }) }],
     ['a password over 72 bytes', '/api/auth/register', { method: 'POST', body: JSON.stringify({ name: 'Long', username: `long_${suffix}`, email: `long-${suffix}@test.invalid`, password: '😀'.repeat(19) }) }],
-    ['an unknown "before" message', `/api/conversations/${conversationId}/messages?before=nope`, { token: a.token }],
+    ['an object instead of an email', '/api/auth/login', { method: 'POST', body: '{"email":{"$gt":""},"password":{"$gt":""}}' }],
+    ['an object instead of a user id', '/api/conversations', { method: 'POST', token: a.token, body: '{"userId":{"$ne":""}}' }],
   ]) {
     const { status } = await rawRequest(backendUrl, path, options)
     check(status === 400, `Expected 400 for ${label}, got ${status}`)
@@ -167,65 +205,64 @@ try {
   check(headers.get('x-content-type-options') === 'nosniff' && !headers.has('x-powered-by'), 'Security headers are missing')
 
   // Messages that used to stop the whole server.
-  for (const payload of [undefined, null, 'text', 42, [], { conversationId, content: { a: 1 } }, { conversationId, content: '\u0000abc' }]) {
+  for (const payload of [undefined, null, 'text', 42, [], { conversationId, content: 'no id' }, { id: randomUUID(), conversationId, content: { a: 1 } }, { id: randomUUID(), conversationId, content: '\u0000abc' }, { id: randomUUID(), conversationId: { $ne: '' }, content: 'abc' }]) {
     const answer = await emitWithReply(socketA, 'message:send', payload)
     check(answer.error, `A malformed message was accepted: ${JSON.stringify(payload)}`)
   }
   const oddReply = waitFor(socketB, 'message:new', message => message.content === 'reply is not a function')
-  socketA.emit('message:send', { conversationId, content: 'reply is not a function' }, 'not a function')
-  await oddReply
-  for (const event of ['message:read', 'typing:set']) socketA.emit(event, null, 'not a function')
+  socketA.emit('message:send', { id: randomUUID(), conversationId, content: 'reply is not a function' }, 'not a function')
+  await confirmReceived(socketB, (await oddReply).id)
+  for (const event of ['message:read', 'message:received', 'typing:set']) socketA.emit(event, null, 'not a function')
   check((await rawRequest(backendUrl, '/api/health')).status === 200 && serverProcess.exitCode === null, 'The server did not survive malformed messages')
 
-  // A third user has no access to the chat and learns nothing about who is online.
-  const c = await request(clientUrl, '/api/auth/register', { method: 'POST', body: JSON.stringify({ name: 'Test User C', username: `userc_${suffix}`, email: `userc-${suffix}@test.invalid`, password }) })
-  check((await rawRequest(backendUrl, `/api/conversations/${conversationId}/messages`, { token: c.token })).status === 404, 'A stranger could read the chat')
-  check((await rawRequest(backendUrl, `/api/conversations/${conversationId}/read`, { method: 'POST', token: c.token })).status === 404, 'A stranger could mark the chat as read')
-  const socketC = await connect(clientUrl, c.token)
-  check((await emitWithReply(socketC, 'message:send', { conversationId, content: 'let me in' })).error, 'A stranger could send into the chat')
-  const strangerSearch = await request(clientUrl, `/api/users/search?q=userb_${suffix}`, { token: c.token })
-  check(strangerSearch.users.length === 1 && !('online' in strangerSearch.users[0]), 'Search showed online status to a stranger')
-  const friendSearch = await request(clientUrl, `/api/users/search?q=userb_${suffix}`, { token: a.token })
-  check(friendSearch.users[0].online === true, 'Search hid online status from a chat partner')
+  // A third user cannot write in the chat and learns nothing about who is online.
+  check((await sendMessage(socketC, conversationId, 'let me in')).error, 'A stranger could send into the chat')
+  const [found] = (await request(clientUrl, `/api/users/search?q=userb_${suffix}`, { token: c.token })).users
+  check(found.id === b.user.id && !('online' in found) && !('email' in found) && !('bio' in found), 'Search showed more than a name')
 
-  // Going offline and online again: only the chat partner hears about it, and waiting messages become delivered.
+  // Going offline and online again: only the chat partner hears about it, and waiting messages arrive then.
   const seenByC = collect(socketC, 'presence:update', 2500)
   const offlineAtA = waitFor(socketA, 'presence:update', event => event.userId === b.user.id && !event.online)
   socketB.disconnect()
   await offlineAtA
-  const waiting = await emitWithReply(socketA, 'message:send', { conversationId, content: 'Are you there?' })
-  check(waiting.message.deliveredAt === null, 'A message to an offline user was marked delivered')
+  const waiting = await sendMessage(socketA, conversationId, 'Are you there?')
+  const lastTick = (await chatWith(a.token, b.user.id)).peerDeliveredUpTo
+  check(lastTick < waiting.message.createdAt, 'A message to an offline user counted as delivered')
   const onlineAtA = waitFor(socketA, 'presence:update', event => event.userId === b.user.id && event.online)
-  const deliveredAtA = waitFor(socketA, 'message:status', event => event.conversationId === conversationId && event.status === 'delivered')
-  await connect(clientUrl, b.token)
-  await Promise.all([onlineAtA, deliveredAtA])
-  const afterReturn = await request(clientUrl, `/api/conversations/${conversationId}/messages`, { token: a.token })
-  check(afterReturn.messages.at(-1).id === waiting.message.id && afterReturn.messages.at(-1).deliveredAt, 'The waiting message was not saved as delivered')
+  const lateTickAtA = waitFor(socketA, 'message:status', event => event.deliveredUpTo === waiting.message.createdAt)
+  const socketB2 = await connect(clientUrl, b.token)
+  await onlineAtA
+  const inbox = token => request(backendUrl, '/api/messages/waiting', { token })
+  check((await inbox(b.token)).messages.map(message => message.id).join() === waiting.message.id && (await inbox(c.token)).messages.length === 0, 'The waiting message did not reach exactly the right person')
+  await confirmReceived(socketB2, waiting.message.id)
+  await lateTickAtA
+  check((await inbox(b.token)).messages.length === 0 && await Message.countDocuments() === 0, 'A message was still waiting after it was saved')
   check(!(await seenByC).some(event => event.userId !== c.user.id), 'A stranger received online updates')
 
-  // Older messages load page by page, in order, with none missing or repeated.
-  const seed = new Database(testDbPath)
-  const insert = seed.prepare('INSERT INTO messages (id, conversation_id, sender_id, content, created_at) VALUES (?, ?, ?, ?, ?)')
-  const sameMoment = new Date(Date.now() - 60_000).toISOString() // equal times are the hard case for paging
-  for (let index = 0; index < 120; index++) insert.run(randomUUID(), conversationId, a.user.id, `old ${index}`, sameMoment)
-  seed.close()
-  const total = afterReturn.messages.length + 120
-  const paged = []
-  for (let before = '', hasMore = true, pages = 0; hasMore; pages++) {
+  // Many waiting messages arrive in pages, in order, and there is a limit to how many can wait.
+  const sameMoment = new Date()
+  await Message.insertMany(Array.from({ length: 500 }, (_, index) => ({ _id: randomUUID(), conversationId, senderId: a.user.id, content: `old ${index}`, createdAt: sameMoment, waitingFor: [b.user.id] })))
+  check((await sendMessage(socketA, conversationId, 'one too many')).error?.includes('waiting'), 'The limit for waiting messages did not work')
+  const collected = new Set()
+  for (let hasMore = true, pages = 0; hasMore; pages++) {
     check(pages < 10, 'Paging never ended')
-    const page = await request(clientUrl, `/api/conversations/${conversationId}/messages?before=${before}`, { token: a.token })
-    check(page.messages.length <= 50, 'A page held more than 50 messages')
-    paged.unshift(...page.messages)
-    before = page.messages[0].id
+    const page = await inbox(b.token)
+    page.messages.forEach(message => collected.add(message.id))
+    await confirmReceived(socketB2, ...page.messages.map(message => message.id))
     hasMore = page.hasMore
   }
-  check(paged.length === total && new Set(paged.map(message => message.id)).size === total, `Paging returned ${paged.length} of ${total} messages`)
+  check(collected.size === 500 && await Message.countDocuments() === 0, `Only ${collected.size} of 500 waiting messages arrived`)
+  const expiry = (await Message.collection.indexes()).find(index => index.expireAfterSeconds === 0)
+  check(expiry?.key.expiresAt === 1, 'Messages that nobody collects would never be deleted')
 
   // Speed limits.
-  const chatWithC = (await request(clientUrl, '/api/conversations', { method: 'POST', token: c.token, body: JSON.stringify({ userId: a.user.id }) })).conversation.id
-  const burst = await Promise.all(Array.from({ length: 15 }, (_, index) => emitWithReply(socketC, 'message:send', { conversationId: chatWithC, content: `burst ${index}` })))
+  // When both people ask, the second request accepts the first.
+  check((await askChat(c.token, a.user.id)).body.status === 'pending' && (await askChat(a.token, c.user.id)).body.status === 'accepted', 'Two crossing requests did not open the chat')
+  const chatWithC = (await chatWith(c.token, a.user.id)).id
+  const burst = await Promise.all(Array.from({ length: 15 }, (_, index) => sendMessage(socketC, chatWithC, `burst ${index}`)))
   const accepted = burst.filter(answer => answer.message).map(answer => answer.message)
-  check(accepted.length === 10 && burst.at(-1).error?.includes('too quickly'), `The message limit let ${accepted.length} of 15 through`)
+  // C's refused message above counts too, unless 10 seconds have passed since.
+  check([9, 10].includes(accepted.length) && burst.at(-1).error?.includes('too quickly'), `The message limit let ${accepted.length} of 15 through`)
   check(accepted.every((message, index) => index === 0 || message.createdAt > accepted[index - 1].createdAt), 'Fast messages were saved out of order')
   const wrongLogin = () => rawRequest(backendUrl, '/api/auth/login', { method: 'POST', body: JSON.stringify({ email: `userc-${suffix}@test.invalid`, password: 'wrong-password' }) })
   for (let attempt = 1; attempt <= 10; attempt++) check((await wrongLogin()).status === 401, `Wrong login ${attempt} should return 401`)
@@ -249,12 +286,16 @@ try {
     check((await patchMe(b.token, body)).status === 400, `A bad profile was accepted: ${JSON.stringify(body)}`)
   }
 
-  // Dashboard numbers, compared with the messages themselves.
-  const { stats } = await request(backendUrl, '/api/users/me/stats', { token: a.token })
-  const count = (sql, ...values) => { const reader = new Database(testDbPath, { readonly: true }); try { return reader.prepare(sql).get(...values).n } finally { reader.close() } }
-  check(stats.chats === 2, `Expected 2 chats, got ${stats.chats}`)
-  check(stats.sent === count('SELECT COUNT(*) AS n FROM messages WHERE sender_id = ?', a.user.id), 'The sent count is wrong')
-  check(stats.received === 11 && stats.unread === 10, `Expected 11 received and 10 unread, got ${stats.received} and ${stats.unread}`)
+  // Declining and ending. Afterwards only the person who said no can ask again.
+  await askChat(b.token, c.user.id)
+  const declined = (await chatWith(c.token, b.user.id)).id
+  check((await closeChat(b.token, declined)).status === 200 && (await askChat(b.token, c.user.id)).body.status === 'pending', 'A request that was taken back could not be sent again')
+  check((await closeChat(c.token, declined)).status === 200 && (await askChat(b.token, c.user.id)).status === 403, 'A declined request could be sent again')
+  check((await askChat(c.token, b.user.id)).body.status === 'pending' && (await acceptChat(b.token, declined)).status === 200, 'The person who declined could not change their mind')
+  const lastWord = await sendMessage(socketB2, declined, 'last word')
+  check(lastWord.message && (await closeChat(c.token, declined)).status === 200, 'A chat could not be ended')
+  check((await sendMessage(socketB2, declined, 'hello?')).error && !(await Message.exists({ conversationId: declined })), 'An ended chat still took or kept messages')
+  check(!('online' in (await chatWith(b.token, c.user.id)).user), 'An ended chat still showed online status')
 
   // Reports.
   const report = (token, body) => rawRequest(backendUrl, '/api/reports', { method: 'POST', token, body: JSON.stringify(body) })
@@ -273,14 +314,15 @@ try {
     check((await rawRequest(backendUrl, `/api/admin${path}`, { method, token: boss.token })).status === 403, `A normal user reached ${method} /api/admin${path}`)
     check((await rawRequest(backendUrl, `/api/admin${path}`, { method })).status === 401, `A signed-out visitor reached ${method} /api/admin${path}`)
   }
-  const runScript = (role, username) => new Promise(done => spawn(process.execPath, ['src/scripts/setAdmin.js', role, username], { cwd: resolve(here, '..'), stdio: 'ignore', env: { ...process.env, DB_PATH: testDbPath } }).once('exit', done))
+  const runNode = (...args) => new Promise(done => spawn(process.execPath, args, { cwd: resolve(here, '..'), stdio: 'ignore', env: { ...process.env, MONGODB_URI: mongo.getUri('selftest') } }).once('exit', done))
+  const runScript = (role, username) => runNode('src/scripts/setAdmin.js', role, username)
   check(await runScript('admin', 'nobody_here') === 1 && await runScript('admin', `boss_${suffix}`) === 0, 'The admin script failed')
   const admin = (path, options = {}) => request(backendUrl, `/api/admin${path}`, { token: boss.token, ...options })
   const adminStats = (await admin('/stats')).stats
   check(adminStats.total === 4 && adminStats.suspended === 0 && adminStats.openReports === 2 && adminStats.online === 3, `Wrong admin numbers: ${JSON.stringify(adminStats)}`)
   const adminAnswers = JSON.stringify([adminStats, await admin('/users'), await admin('/reports')])
-  for (const secret of ['Hello from account A', 'burst 1', 'old 1', 'password', '@test.invalid', conversationId]) check(!adminAnswers.includes(secret), `An admin answer contained private data: ${secret}`)
-  check((await rawRequest(backendUrl, `/api/conversations/${conversationId}/messages`, { token: boss.token })).status === 404, 'An administrator could read a private chat')
+  for (const secret of ['Hello from account A', 'burst 1', 'password', '@test.invalid', conversationId]) check(!adminAnswers.includes(secret), `An admin answer contained private data: ${secret}`)
+  check((await inbox(boss.token)).messages.length === 0 && (await request(backendUrl, '/api/conversations', { token: boss.token })).conversations.length === 0, 'An administrator could see private chats')
   const openReport = (await admin('/reports')).reports.find(item => item.kind === 'user')
   await admin(`/reports/${openReport.id}`, { method: 'PATCH', body: JSON.stringify({ status: 'resolved' }) })
   check((await request(backendUrl, '/api/reports/mine', { token: a.token })).reports[0].status === 'resolved', 'The reporter did not see the new status')
@@ -312,18 +354,40 @@ try {
   check((await signIn(password)).status === 401 && (await signIn(newPassword)).status === 200, 'Login does not follow the new password')
   await connect(clientUrl, changed.body.token) // keeps a socket open for the stop test below
 
-  // A database from before Phase 3 is upgraded with its data kept, and copied first.
+  // A forgotten password: the script sets a temporary one and ends every session.
+  check(await runNode('src/scripts/resetPassword.js', 'nobody_here') === 1 && await runNode('src/scripts/resetPassword.js', `userc_${suffix}`) === 0, 'The password script failed')
+  check((await rawRequest(backendUrl, '/api/auth/me', { token: c.token })).status === 401, 'An old session survived the password script')
+
+  // The old SQLite data moves into MongoDB. The old file stays as it is, and a second run adds nothing.
   const old = new Database(oldDbPath)
-  old.exec(`CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, username TEXT NOT NULL COLLATE NOCASE UNIQUE, email TEXT NOT NULL COLLATE NOCASE UNIQUE, password_hash TEXT NOT NULL, avatar TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT '2026-01-01T00:00:00.000Z')`)
-  old.prepare('INSERT INTO users (id, name, username, email, password_hash, avatar) VALUES (?, ?, ?, ?, ?, ?)').run('old-user', 'Old User', 'olduser', 'old@test.invalid', storedHash, 'OU')
+  old.exec(`CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT, username TEXT, email TEXT, password_hash TEXT, avatar TEXT, created_at TEXT);
+    CREATE TABLE conversations (id TEXT PRIMARY KEY, pair_key TEXT, created_at TEXT);
+    CREATE TABLE conversation_participants (conversation_id TEXT, user_id TEXT);
+    CREATE TABLE messages (id TEXT PRIMARY KEY, conversation_id TEXT, sender_id TEXT, content TEXT, created_at TEXT, delivered_at TEXT, read_at TEXT)`)
+  const oldTime = second => `2026-01-01T00:00:0${second}.000Z`
+  const addOldUser = old.prepare('INSERT INTO users VALUES (?, ?, ?, ?, ?, ?, ?)')
+  for (const name of ['Olga', 'Omar']) addOldUser.run(`id-${name}`, name, `${name}_${suffix}`, `${name}-${suffix}@Test.invalid`, storedHash, 'O', oldTime(0))
+  addOldUser.run('id-clash', 'Clash', `usera_${suffix}`, `clash-${suffix}@test.invalid`, storedHash, 'C', oldTime(0))
+  old.prepare('INSERT INTO conversations VALUES (?, ?, ?)').run('old-chat', 'id-Olga:id-Omar', oldTime(0))
+  for (const id of ['id-Olga', 'id-Omar']) old.prepare('INSERT INTO conversation_participants VALUES (?, ?)').run('old-chat', id)
+  const oldIds = [randomUUID(), randomUUID()]
+  const addOldMessage = old.prepare('INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?)')
+  addOldMessage.run(oldIds[0], 'old-chat', 'id-Olga', 'old and read', oldTime(1), oldTime(2), oldTime(3))
+  addOldMessage.run(oldIds[1], 'old-chat', 'id-Olga', 'old and unread', oldTime(4), null, null)
   old.close()
-  const oldPort = await freePort()
-  const oldServer = spawn(process.execPath, ['src/server.js'], { cwd: resolve(here, '..'), stdio: 'ignore', env: { ...process.env, PORT: String(oldPort), HOST: '127.0.0.1', DB_PATH: oldDbPath, JWT_SECRET: randomUUID() } })
-  processes.push(oldServer)
-  await waitForHttp(`http://127.0.0.1:${oldPort}/api/health`, oldServer, 'Server with an old database')
-  const oldLogin = await request(`http://127.0.0.1:${oldPort}`, '/api/auth/login', { method: 'POST', body: JSON.stringify({ email: 'old@test.invalid', password }) })
-  check(oldLogin.user.username === 'olduser' && oldLogin.user.bio === '' && oldLogin.user.role === 'user', 'The old account was not upgraded correctly')
-  check(existsSync(oldBackupPath), 'No copy of the old database was made')
+  const fileBefore = readFileSync(oldDbPath)
+  check(await runNode('src/scripts/importSqlite.js', oldDbPath) === 0 && readFileSync(oldDbPath).equals(fileBefore), 'The import failed or changed the old file')
+  const signInOld = name => request(backendUrl, '/api/auth/login', { method: 'POST', body: JSON.stringify({ email: `${name}-${suffix}@test.invalid`, password }) })
+  const [olga, omar] = [await signInOld('olga'), await signInOld('omar')]
+  const omarChat = await chatWith(omar.token, olga.user.id)
+  check(omarChat.status === 'accepted' && omarChat.readUpTo === oldTime(1), 'The old chat was not copied correctly')
+  for (const person of [olga, omar]) {
+    check((await inbox(person.token)).messages.map(message => message.id).join() === oldIds.join(), 'The old messages do not wait for both people')
+    await confirmReceived(await connect(clientUrl, person.token), ...oldIds)
+  }
+  check(await Message.countDocuments({ conversationId: 'old-chat' }) === 0, 'Old messages stayed on the server')
+  check(await runNode('src/scripts/importSqlite.js', oldDbPath) === 0 && await Message.countDocuments({ conversationId: 'old-chat' }) === 0, 'A second import added messages again')
+  check(!(await User.exists({ _id: 'id-clash' })) && (await signIn(newPassword)).status === 200, 'The import replaced an existing account')
 
   // Windows ends a process at once, so a clean stop can only be checked elsewhere.
   if (process.platform !== 'win32') {
@@ -332,9 +396,9 @@ try {
     check(await Promise.race([stopped, delay(4000).then(() => 'timeout')]) === 0, 'The server did not stop cleanly with open sockets')
   }
 
-  console.log('PASS: health, Vite proxy/CORS, registration, bcrypt, duplicate rejection, login, search, conversation creation, live two-way messaging, read receipts, and persisted history.')
-  console.log('PASS: JWT_SECRET check, 400 for bad input, security headers, malformed messages, outsider access, private online status, delivery after reconnect, older messages, message and login limits, and invalid sessions.')
-  console.log('PASS: profiles, dashboard numbers, reports, admin rules and privacy, the admin script, suspend and restore, password change ending old sessions, and the database upgrade.')
+  console.log('PASS: start-up rules, Vite proxy/CORS, registration, bcrypt, login, search, chat requests, live two-way messaging, ticks, and deletion from the server after delivery.')
+  console.log('PASS: 400 for bad input, security headers, malformed messages, outsider access, private online status, waiting messages, message and login limits, and invalid sessions.')
+  console.log('PASS: declining and ending chats, profiles, reports, admin rules and privacy, suspend and restore, password change and reset, and the import of old SQLite data.')
 } catch (error) {
   console.error('FAIL:', error.message, error.cause?.message ?? '')
   process.exitCode = 1
@@ -345,7 +409,7 @@ try {
     if (child.exitCode !== null) resolveExit()
     else { const timeout = setTimeout(resolveExit, 2000); child.once('exit', () => { clearTimeout(timeout); resolveExit() }) }
   })))
-  for (const path of [testDbPath, oldDbPath, oldBackupPath]) {
-    for (const ending of ['', '-shm', '-wal']) { try { unlinkSync(`${path}${ending}`) } catch { /* temporary database file may not exist */ } }
-  }
+  await mongoose.disconnect()
+  await mongo?.stop()
+  try { unlinkSync(oldDbPath) } catch { /* the test may have stopped before this file was made */ }
 }

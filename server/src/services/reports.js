@@ -1,20 +1,18 @@
 import { randomUUID } from 'node:crypto'
-import { db } from '../config/database.js'
+import { Report } from '../models/Report.js'
 
 export const USER_REASONS = ['spam', 'harassment', 'impersonation', 'other']
 
-export function hasOpenReport(reporterId, reportedUserId) {
-  return Boolean(db.prepare("SELECT 1 FROM reports WHERE reporter_id = ? AND reported_user_id = ? AND status = 'open'").get(reporterId, reportedUserId))
+export async function hasOpenReport(reporterId, reportedUserId) {
+  return Boolean(await Report.exists({ reporterId, reportedUserId, status: 'open' }))
 }
 
-export function createReport({ kind, reporterId, reportedUserId = null, reason, details }) {
-  const now = new Date().toISOString()
-  db.prepare('INSERT INTO reports (id, kind, reporter_id, reported_user_id, reason, details, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-    .run(randomUUID(), kind, reporterId, reportedUserId, reason, details, now, now)
+export async function createReport({ kind, reporterId, reportedUserId = null, reason, details }) {
+  await Report.create({ _id: randomUUID(), kind, reporterId, reportedUserId, reason, details })
 }
 
-export function listOwnReports(reporterId) {
-  return db.prepare(`SELECT r.id, r.kind, r.reason, r.details, r.status, r.created_at AS createdAt, u.username AS reportedUsername
-    FROM reports r LEFT JOIN users u ON u.id = r.reported_user_id
-    WHERE r.reporter_id = ? ORDER BY r.created_at DESC LIMIT 50`).all(reporterId)
+export async function listOwnReports(reporterId) {
+  const reports = await Report.find({ reporterId }).sort({ createdAt: -1 }).limit(50).populate('reportedUserId', 'username').lean()
+  return reports.map(({ _id, kind, reason, details, status, createdAt, reportedUserId: person }) =>
+    ({ id: _id, kind, reason, details, status, createdAt, reportedUsername: person?.username ?? null }))
 }

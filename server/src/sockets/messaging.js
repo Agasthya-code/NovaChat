@@ -1,15 +1,16 @@
-import { isConversationMember } from '../config/database.js'
-import { createMessage, findPeerId, listPeerIds, markRead, markWaitingDelivered } from '../services/messages.js'
+import { findPeerId, listPeerIds } from '../services/conversations.js'
+import { confirmReceived, createMessage, markRead, nextTimestamp } from '../services/messages.js'
 import { createSpeedLimit } from '../utils/speedLimit.js'
 import { hasNullCharacter } from '../utils/text.js'
 
 const maySendMessage = createSpeedLimit({ limit: 10, windowMs: 10_000 })
-const maySendSignal = createSpeedLimit({ limit: 100, windowMs: 10_000 }) // typing and read updates
+const maySendSignal = createSpeedLimit({ limit: 100, windowMs: 10_000 }) // typing, received and read updates
+const isUuid = value => typeof value === 'string' && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value)
 
 export function installMessaging(io, onlineUsers) {
   // Only people who share a chat with this user learn whether they are online.
-  const announcePresence = (userId, online) => {
-    for (const peerId of listPeerIds(userId)) io.to(`user:${peerId}`).emit('presence:update', { userId, online })
+  const announcePresence = async (userId, online) => {
+    for (const peerId of await listPeerIds(userId)) io.to(`user:${peerId}`).emit('presence:update', { userId, online })
   }
 
   io.on('connection', socket => {
@@ -18,57 +19,72 @@ export function installMessaging(io, onlineUsers) {
     // Every event goes through here. The payload and the reply function both come
     // from the browser, so neither can be trusted, and an error in one event must
     // never stop the whole server.
-    const on = (event, handler) => socket.on(event, (payload, acknowledge) => {
+    const on = (event, handler) => socket.on(event, async (payload, acknowledge) => {
       const reply = typeof acknowledge === 'function' ? acknowledge : () => {}
       try {
-        handler(payload !== null && typeof payload === 'object' ? payload : {}, reply)
+        await handler(payload !== null && typeof payload === 'object' ? payload : {}, reply)
       } catch (error) {
         console.error(`[NovaChat] ${event} failed:`, error)
         reply({ error: 'Something went wrong. Please try again.' })
       }
     })
 
-    on('message:send', (payload, reply) => {
-      const conversationId = typeof payload.conversationId === 'string' ? payload.conversationId : ''
+    on('message:send', async (payload, reply) => {
+      const { id, conversationId } = payload
       const content = typeof payload.content === 'string' ? payload.content.trim() : ''
-      if (!conversationId || !content || content.length > 4000) return reply({ error: 'Message must contain 1–4000 characters.' })
+      if (!isUuid(id) || typeof conversationId !== 'string' || !content || content.length > 4000) return reply({ error: 'Message must contain 1–4000 characters.' })
       if (hasNullCharacter(content)) return reply({ error: 'The message contains a character that is not allowed.' })
-      if (!isConversationMember(conversationId, userId)) return reply({ error: 'Conversation not found.' })
       if (!maySendMessage(userId)) return reply({ error: 'You are sending messages too quickly. Wait a few seconds.' })
-      const peerId = findPeerId(conversationId, userId)
-      if (!peerId) return reply({ error: 'Conversation recipient not found.' })
-      const message = createMessage({ conversationId, senderId: userId, content, delivered: onlineUsers.has(peerId) })
-      io.to(`user:${userId}`).to(`user:${peerId}`).emit('message:new', message)
-      reply({ message })
+      const createdAt = nextTimestamp() // before the first await, so messages keep the order they were sent in
+      const peerId = await findPeerId(conversationId, userId)
+      if (!peerId) return reply({ error: 'You can only write in an accepted chat.' })
+      const result = await createMessage({ id, conversationId, senderId: userId, peerId, content, createdAt })
+      if (result.message) io.to(`user:${userId}`).to(`user:${peerId}`).emit('message:new', result.message)
+      reply(result)
     })
 
-    on('message:read', payload => {
-      if (typeof payload.conversationId !== 'string' || !maySendSignal(userId)) return
-      if (isConversationMember(payload.conversationId, userId)) markRead(io, payload.conversationId, userId)
+    // This device has saved the messages. The server deletes its copies and the sender sees two ticks.
+    on('message:received', async (payload, reply) => {
+      const ids = Array.isArray(payload.ids) ? payload.ids.slice(0, 100).filter(isUuid) : []
+      if (!ids.length || !maySendSignal(userId)) return reply({ error: 'Nothing was confirmed.' })
+      for (const { conversationId, senderId, at } of await confirmReceived(userId, ids)) {
+        io.to(`user:${senderId}`).emit('message:status', { conversationId, userId, deliveredUpTo: at })
+      }
+      reply({ confirmed: true })
     })
 
-    on('typing:set', payload => {
+    on('message:read', async payload => {
       const { conversationId } = payload
-      if (typeof conversationId !== 'string' || !maySendSignal(userId) || !isConversationMember(conversationId, userId)) return
-      const peerId = findPeerId(conversationId, userId)
+      const time = typeof payload.upTo === 'string' ? Date.parse(payload.upTo) : NaN
+      if (typeof conversationId !== 'string' || Number.isNaN(time) || !maySendSignal(userId)) return
+      const upTo = new Date(Math.min(time, Date.now() + 1000))
+      const peerId = await findPeerId(conversationId, userId)
+      if (!peerId || !(await markRead(conversationId, userId, upTo))) return
+      // Your own other devices hear it too, so their unread number goes away.
+      io.to(`user:${userId}`).to(`user:${peerId}`).emit('message:status', { conversationId, userId, readUpTo: upTo })
+    })
+
+    on('typing:set', async payload => {
+      const { conversationId } = payload
+      if (typeof conversationId !== 'string' || !maySendSignal(userId)) return
+      const peerId = await findPeerId(conversationId, userId)
       if (peerId) io.to(`user:${peerId}`).emit('typing:update', { conversationId, userId, typing: Boolean(payload.typing) })
     })
 
-    socket.on('disconnect', () => {
+    const logPresenceError = error => console.error('[NovaChat] Presence update failed:', error)
+
+    socket.on('disconnect', reason => {
       const sockets = onlineUsers.get(userId)
       sockets?.delete(socket.id)
       if (sockets?.size !== 0) return
       onlineUsers.delete(userId)
-      try { announcePresence(userId, false) } catch (error) { console.error('[NovaChat] Presence update failed:', error) }
+      if (reason !== 'server shutting down') announcePresence(userId, false).catch(logPresenceError)
     })
 
     // One user can have several tabs open, so keep a set of sockets for each user.
     socket.join(`user:${userId}`)
     const firstConnection = !onlineUsers.has(userId)
     onlineUsers.set(userId, (onlineUsers.get(userId) ?? new Set()).add(socket.id))
-    try {
-      markWaitingDelivered(io, userId)
-      if (firstConnection) announcePresence(userId, true)
-    } catch (error) { console.error('[NovaChat] Connection setup failed:', error) }
+    if (firstConnection) announcePresence(userId, true).catch(logPresenceError)
   })
 }

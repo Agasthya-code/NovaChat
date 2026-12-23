@@ -1,44 +1,46 @@
 // Admins look after accounts and reports. They must never see private messages,
-// so nothing in this file may read the messages or conversations tables.
-import { db } from '../config/database.js'
+// so nothing in this file may read the messages or conversations collections.
+import { Report } from '../models/Report.js'
+import { User } from '../models/User.js'
+import { contains } from './users.js'
 
 export const PAGE_SIZE = 25
 
-export function countUsers() {
-  const weekAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString()
+// One extra document is read. If it exists, there is another page.
+const page = (query, number) => query.skip(number * PAGE_SIZE).limit(PAGE_SIZE + 1).lean()
+
+export async function countUsers() {
+  const weekAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000)
+  const [total, suspended, newThisWeek, openReports] = await Promise.all([
+    User.countDocuments(), User.countDocuments({ suspendedAt: { $ne: null } }),
+    User.countDocuments({ createdAt: { $gte: weekAgo } }), Report.countDocuments({ status: 'open' }),
+  ])
+  return { total, suspended, newThisWeek, openReports }
+}
+
+export async function listUsers({ query, suspendedOnly, page: number }) {
+  const match = contains(query)
+  const filter = { $or: [{ username: match }, { name: match }], ...(suspendedOnly ? { suspendedAt: { $ne: null } } : {}) }
+  const users = await page(User.find(filter, 'name username avatar role createdAt suspendedAt').sort({ createdAt: -1, _id: 1 }), number)
+  return { users: users.slice(0, PAGE_SIZE).map(({ _id, ...user }) => ({ id: _id, ...user })), hasMore: users.length > PAGE_SIZE }
+}
+
+export async function setSuspended(id, suspended) {
+  await User.updateOne({ _id: id }, { suspendedAt: suspended ? new Date() : null })
+}
+
+export async function listReports({ status, page: number }) {
+  const reports = await page(Report.find({ status }).sort({ createdAt: -1, _id: 1 })
+    .populate('reporterId', 'username').populate('reportedUserId', 'name username role suspendedAt'), number)
   return {
-    ...db.prepare(`SELECT COUNT(*) AS total, COUNT(suspended_at) AS suspended,
-      COUNT(CASE WHEN created_at >= ? THEN 1 END) AS newThisWeek FROM users`).get(weekAgo),
-    openReports: db.prepare("SELECT COUNT(*) AS count FROM reports WHERE status = 'open'").get().count,
+    reports: reports.slice(0, PAGE_SIZE).map(({ _id, kind, reason, details, createdAt, reporterId: reporter, reportedUserId: person }) => ({
+      id: _id, kind, reason, details, status, createdAt, reporterUsername: reporter?.username ?? 'unknown',
+      reportedUser: person ? { id: person._id, name: person.name, username: person.username, role: person.role, suspendedAt: person.suspendedAt } : null,
+    })),
+    hasMore: reports.length > PAGE_SIZE,
   }
 }
 
-export function listUsers({ query, suspendedOnly, page }) {
-  const like = `%${query.replace(/[\\%_]/g, '\\$&')}%`
-  const rows = db.prepare(`SELECT id, name, username, avatar, role, created_at AS createdAt, suspended_at AS suspendedAt FROM users
-    WHERE (username LIKE ? ESCAPE '\\' OR name LIKE ? ESCAPE '\\') ${suspendedOnly ? 'AND suspended_at IS NOT NULL' : ''}
-    ORDER BY created_at DESC, id LIMIT ? OFFSET ?`).all(like, like, PAGE_SIZE + 1, page * PAGE_SIZE)
-  return { users: rows.slice(0, PAGE_SIZE), hasMore: rows.length > PAGE_SIZE }
-}
-
-export function setSuspended(id, suspended) {
-  db.prepare('UPDATE users SET suspended_at = ? WHERE id = ?').run(suspended ? new Date().toISOString() : null, id)
-}
-
-export function listReports({ status, page }) {
-  const rows = db.prepare(`SELECT r.id, r.kind, r.reason, r.details, r.status, r.created_at AS createdAt,
-      reporter.username AS reporterUsername,
-      reported.id AS reportedId, reported.name AS reportedName, reported.username AS reportedUsername,
-      reported.role AS reportedRole, reported.suspended_at AS reportedSuspendedAt
-    FROM reports r JOIN users reporter ON reporter.id = r.reporter_id LEFT JOIN users reported ON reported.id = r.reported_user_id
-    WHERE r.status = ? ORDER BY r.created_at DESC, r.id LIMIT ? OFFSET ?`).all(status, PAGE_SIZE + 1, page * PAGE_SIZE)
-  const reports = rows.slice(0, PAGE_SIZE).map(({ reportedId, reportedName, reportedUsername, reportedRole, reportedSuspendedAt, ...report }) => ({
-    ...report,
-    reportedUser: reportedId ? { id: reportedId, name: reportedName, username: reportedUsername, role: reportedRole, suspendedAt: reportedSuspendedAt } : null,
-  }))
-  return { reports, hasMore: rows.length > PAGE_SIZE }
-}
-
-export function setReportStatus(id, status) {
-  return db.prepare('UPDATE reports SET status = ?, updated_at = ? WHERE id = ?').run(status, new Date().toISOString(), id).changes > 0
+export async function setReportStatus(id, status) {
+  return (await Report.updateOne({ _id: id }, { status })).matchedCount > 0
 }

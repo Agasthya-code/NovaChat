@@ -5,7 +5,7 @@ export function Avatar({ user, size = 'normal' }: { user: User; size?: 'small' |
   return (
     <span className={`avatar ${colorFor(user.id)} ${size}`}>
       {user.avatar || initials(user.name)}
-      <i className={user.online ? 'online' : ''} />
+      {user.online !== undefined && <i className={user.online ? 'online' : ''} />}
     </span>
   )
 }

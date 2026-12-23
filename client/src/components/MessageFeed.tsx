@@ -1,22 +1,21 @@
 import { useLayoutEffect, useRef } from 'react'
 import { Check, CheckCheck, MessageCircle } from 'lucide-react'
-import type { Message, User } from '../services/types'
+import type { Conversation, Message, User } from '../services/types'
 import { formatTime } from '../lib/format'
 import { Avatar } from './Avatar'
 
 interface Props {
   messages: Message[]
   me: User
-  peer: User
+  chat: Conversation
   typing: boolean
-  status: 'loading' | 'ready' | 'error'
+  loading: boolean
   hasOlder: boolean
-  loadingOlder: boolean
   onLoadOlder: () => void
-  onRetry: () => void
 }
 
-export function MessageFeed({ messages, me, peer, typing, status, hasOlder, loadingOlder, onLoadOlder, onRetry }: Props) {
+export function MessageFeed({ messages, me, chat, typing, loading, hasOlder, onLoadOlder }: Props) {
+  const peer = chat.user
   const feedRef = useRef<HTMLDivElement>(null)
   const atBottom = useRef(true)
   const previous = useRef({ firstId: '', lastId: '', height: 0 })
@@ -43,7 +42,7 @@ export function MessageFeed({ messages, me, peer, typing, status, hasOlder, load
   return (
     <div className="message-feed" ref={feedRef} onScroll={onScroll}>
       <div className="messages">
-        {hasOlder && <button className="load-older" onClick={onLoadOlder} disabled={loadingOlder}>{loadingOlder ? 'Loading…' : 'Load older messages'}</button>}
+        {hasOlder && <button className="load-older" onClick={onLoadOlder}>Load older messages</button>}
 
         {messages.map((item, index) => {
           const mine = item.senderId === me.id
@@ -55,8 +54,8 @@ export function MessageFeed({ messages, me, peer, typing, status, hasOlder, load
                   <div className="bubble">{item.content}</div>
                   <div className="message-meta">
                     <time>{formatTime(item.createdAt)}</time>
-                    {mine && (item.readAt ? <CheckCheck size={14} className="read-check" aria-label="Read" />
-                      : item.deliveredAt ? <CheckCheck size={14} aria-label="Delivered" />
+                    {mine && (item.createdAt <= chat.peerReadUpTo ? <CheckCheck size={14} className="read-check" aria-label="Read" />
+                      : item.createdAt <= chat.peerDeliveredUpTo ? <CheckCheck size={14} aria-label="Delivered" />
                         : <Check size={14} aria-label="Sent" />)}
                   </div>
                 </div>
@@ -65,11 +64,8 @@ export function MessageFeed({ messages, me, peer, typing, status, hasOlder, load
           )
         })}
 
-        {messages.length === 0 && status === 'loading' && <div className="empty-chat" role="status">Loading messages…</div>}
-        {messages.length === 0 && status === 'error' && (
-          <div className="empty-chat"><b>Messages did not load</b><button className="load-older" onClick={onRetry}>Try again</button></div>
-        )}
-        {messages.length === 0 && status === 'ready' && (
+        {messages.length === 0 && loading && <div className="empty-chat" role="status">Loading messages…</div>}
+        {messages.length === 0 && !loading && (
           <div className="empty-chat">
             <div className="empty-icon"><MessageCircle size={23} /></div>
             <b>It starts with a hello</b>

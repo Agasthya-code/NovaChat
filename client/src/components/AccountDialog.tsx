@@ -1,8 +1,10 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { Bug } from 'lucide-react'
+import type { KeepMode } from '../lib/deviceStore'
 import { formatDate } from '../lib/format'
 import { errorText, type Request } from '../services/api'
-import type { AuthResponse, OwnReport, User, UserStats } from '../services/types'
+import type { AuthResponse, ChatStats, OwnReport, User } from '../services/types'
+import { ChatStorage } from './ChatStorage'
 import { Modal } from './Modal'
 import { Stat } from './Stat'
 import { Tabs } from './Tabs'
@@ -11,6 +13,10 @@ type Tab = 'dashboard' | 'profile' | 'password'
 
 interface Props {
   user: User
+  stats: ChatStats
+  keepMode: KeepMode
+  onKeepModeChange: (mode: KeepMode) => void
+  onClearChats: () => void
   request: Request
   notify: (text: string) => void
   onUserChange: (user: User) => void
@@ -35,27 +41,27 @@ type PanelProps = Omit<Props, 'onClose'>
 
 const reasonLabels: Record<string, string> = { spam: 'spam', harassment: 'harassment', impersonation: 'impersonation', other: 'other' }
 
-function Dashboard({ request, onReportBug }: PanelProps) {
-  const [stats, setStats] = useState<UserStats>()
+function Dashboard({ stats, keepMode, onKeepModeChange, onClearChats, request, onReportBug }: PanelProps) {
   const [reports, setReports] = useState<OwnReport[]>()
   const [error, setError] = useState('')
 
   useEffect(() => {
     let cancelled = false
-    Promise.all([request<{ stats: UserStats }>('/users/me/stats'), request<{ reports: OwnReport[] }>('/reports/mine')])
-      .then(([first, second]) => { if (!cancelled) { setStats(first.stats); setReports(second.reports) } })
-      .catch(problem => { if (!cancelled) setError(errorText(problem, 'Could not load your dashboard.')) })
+    request<{ reports: OwnReport[] }>('/reports/mine')
+      .then(result => { if (!cancelled) setReports(result.reports) })
+      .catch(problem => { if (!cancelled) setError(errorText(problem, 'Could not load your reports.')) })
     return () => { cancelled = true }
   }, [request])
 
   return <>
     {error && <div className="form-error" role="alert">{error}</div>}
     <div className="stats">
-      <Stat label="Chats" value={stats?.chats} />
-      <Stat label="Sent" value={stats?.sent} />
-      <Stat label="Received" value={stats?.received} />
-      <Stat label="Unread" value={stats?.unread} />
+      <Stat label="Chats" value={stats.chats} />
+      <Stat label="Sent" value={stats.sent} />
+      <Stat label="Received" value={stats.received} />
+      <Stat label="Unread" value={stats.unread} />
     </div>
+    <ChatStorage mode={keepMode} onChange={onKeepModeChange} onClearAll={onClearChats} />
     <div className="list-heading">
       <h3>My reports</h3>
       <button className="small-button" onClick={onReportBug}><Bug size={15} /> Report a bug</button>

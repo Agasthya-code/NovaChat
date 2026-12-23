@@ -1,35 +1,32 @@
-import { api } from '../services/api'
-import type { Message, MessagePage } from '../services/types'
-
-/** Joins two lists without duplicates, oldest first. The incoming copy wins because it has newer ticks. */
-export function mergeMessages(current: Message[], incoming: Message[]) {
-  const byId = new Map(current.map(item => [item.id, item]))
-  for (const item of incoming) byId.set(item.id, { ...byId.get(item.id), ...item })
-  return [...byId.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
-}
-
-export const fetchPage = (conversationId: string, token: string, options: { before?: string; limit?: number } = {}) => {
-  const params = new URLSearchParams()
-  if (options.before) params.set('before', options.before)
-  if (options.limit) params.set('limit', String(options.limit))
-  return api<MessagePage>(`/conversations/${conversationId}/messages?${params}`, token)
-}
-
-const MAX_CATCH_UP_PAGES = 10
+import type { Message } from '../services/types'
 
 /**
- * After a reconnect: reads pages from the newest backwards until one reaches a
- * message we already have. `complete` is false when the gap was too long to fill.
+ * Joins two lists without duplicates, oldest first. A message that is already
+ * here never changes, so nobody can rewrite your copy by sending its id again.
  */
-export async function fetchMissed(conversationId: string, token: string, known: Message[]) {
-  const knownIds = new Set(known.map(item => item.id))
-  let messages: Message[] = []
-  let hasMore = true
-  for (let page = 0; page < MAX_CATCH_UP_PAGES && hasMore; page++) {
-    const result = await fetchPage(conversationId, token, { limit: 100, before: messages[0]?.id })
-    messages = [...result.messages, ...messages]
-    hasMore = result.hasMore
-    if (result.messages.some(item => knownIds.has(item.id))) return { messages, hasMore, complete: true }
+export function mergeMessages(current: Message[], incoming: Message[]) {
+  const known = new Set(current.map(item => item.id))
+  const added = incoming.filter(item => !known.has(item.id) && known.add(item.id))
+  if (!added.length) return current
+  return [...current, ...added].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
+}
+
+/** Messages of all chats, by chat id. */
+export type MessagesByChat = Record<string, Message[]>
+
+export function addMessages(all: MessagesByChat, incoming: Message[]) {
+  const next = { ...all }
+  for (const id of new Set(incoming.map(item => item.conversationId))) {
+    next[id] = mergeMessages(next[id] ?? [], incoming.filter(item => item.conversationId === id))
   }
-  return { messages, hasMore, complete: !hasMore }
+  return next
+}
+
+/** A random id. crypto.randomUUID() is missing when you open the app from a phone over plain http. */
+export function newId() {
+  const bytes = crypto.getRandomValues(new Uint8Array(16))
+  bytes[6] = (bytes[6] & 0x0f) | 0x40
+  bytes[8] = (bytes[8] & 0x3f) | 0x80
+  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
 }

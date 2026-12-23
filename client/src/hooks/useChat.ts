@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { io, type Socket } from 'socket.io-client'
-import { fetchMissed, fetchPage, mergeMessages } from '../lib/messages'
+import { createDeviceStore, readKeepMode, writeKeepMode, type KeepMode } from '../lib/deviceStore'
+import { addMessages, newId, type MessagesByChat } from '../lib/messages'
 import { api, ApiError, errorText, isInvalidSession, socketBase } from '../services/api'
-import type { Conversation, Message, User } from '../services/types'
+import type { ChatStats, Conversation, Message, MessagePage, ServerConversation, User } from '../services/types'
+import { useLatestState } from './useLatestState'
 
 interface Options {
   token: string
@@ -12,101 +14,115 @@ interface Options {
   onInvalidSession: (message?: string) => void
 }
 
-interface StatusEvent { conversationId: string; status: 'delivered' | 'read'; at: string }
+interface StatusEvent { conversationId: string; userId: string; deliveredUpTo?: string; readUpTo?: string }
 interface TypingEvent { conversationId: string; userId: string; typing: boolean }
+
+const PAGE_SIZE = 50
 
 const lastActivity = (item: Conversation) => item.lastMessage?.createdAt ?? item.createdAt
 const newestFirst = (a: Conversation, b: Conversation) => lastActivity(b).localeCompare(lastActivity(a))
+// Every time is an ISO text such as 2026-12-23T06:43:41.000Z, so comparing the text compares the time.
+const later = (a: string, b?: string) => b && b > a ? b : a
 
-/** Everything about chats that is not layout: loading, live updates, drafts and sending. */
+/** Everything about chats that is not layout: loading, saving on this device, live updates, drafts and sending. */
 export function useChat({ token, user, notify, onInvalidSession }: Options) {
-  const [conversations, setConversations] = useState<Conversation[]>([])
+  const [chats, updateChats, latestChats] = useLatestState<ServerConversation[]>([])
+  const [messagesByChat, updateMessages, latestMessages] = useLatestState<MessagesByChat>({})
+  const [loaded, setLoaded] = useState(false)
   const [activeId, setActiveId] = useState<string | null>(null)
-  const [messages, setMessages] = useState<Message[]>([])
-  const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('ready')
-  const [hasOlder, setHasOlder] = useState(false)
-  const [loadingOlder, setLoadingOlder] = useState(false)
+  const [shownFrom, setShownFrom] = useState('') // time of the oldest message on screen
   const [drafts, setDrafts] = useState<Record<string, string>>({})
   const [typing, setTyping] = useState(false)
   const [connected, setConnected] = useState(false)
+  const [keepMode, setKeepModeState] = useState(() => readKeepMode(user.id))
+  const store = useMemo(() => createDeviceStore(user.id), [user.id])
 
   // Socket handlers live for a long time, so they read the latest values from refs.
   const socketRef = useRef<Socket | null>(null)
   const activeIdRef = useRef<string | null>(null)
-  const latest = useRef({ conversations, messages, status })
-  useEffect(() => { latest.current = { conversations, messages, status } }, [conversations, messages, status])
   const typingSentAt = useRef(0)
   const stopTypingTimer = useRef<number | undefined>(undefined)
   const peerTypingTimer = useRef<number | undefined>(undefined)
-
-  /** Returns true when the error was an expired session, which signs the user out. */
-  const handleInvalidSession = useCallback((reason: unknown) => {
-    if (!isInvalidSession(reason)) return false
-    onInvalidSession(errorText(reason, ''))
-    return true
-  }, [onInvalidSession])
+  const unconfirmed = useRef<{ id: string; conversationId: string; content: string } | null>(null)
 
   const fail = useCallback((reason: unknown, fallback: string) => {
-    if (!handleInvalidSession(reason)) notify(errorText(reason, fallback))
-  }, [handleInvalidSession, notify])
+    if (isInvalidSession(reason)) onInvalidSession(errorText(reason, ''))
+    else notify(errorText(reason, fallback))
+  }, [onInvalidSession, notify])
 
   const refreshConversations = useCallback(async () => {
     try {
-      setConversations((await api<{ conversations: Conversation[] }>('/conversations', token)).conversations)
+      const { conversations } = await api<{ conversations: ServerConversation[] }>('/conversations', token)
+      updateChats(() => conversations)
     } catch (reason) {
       // Without a connection the "Reconnecting" notice already explains the problem.
       if (reason instanceof ApiError && reason.status === 0) return
       fail(reason, 'Could not load conversations.')
     }
-  }, [token, fail])
+  }, [token, fail, updateChats])
+
+  const isUnread = useCallback((message: Message) => {
+    const chat = latestChats.current.find(item => item.id === message.conversationId)
+    return message.senderId !== user.id && message.createdAt > (chat?.readUpTo ?? '')
+  }, [user.id, latestChats])
 
   /** Marks a chat as read, but only while the person can really see it. */
-  const markRead = useCallback(async (conversationId: string) => {
-    if (activeIdRef.current !== conversationId || document.visibilityState !== 'visible' || !document.hasFocus()) return false
-    setConversations(prev => prev.map(item => item.id === conversationId ? { ...item, unread: 0 } : item))
-    // If this fails, the chat is marked again on the next message, focus or reconnect.
-    try { await api(`/conversations/${conversationId}/read`, token, { method: 'POST' }) }
-    catch (reason) { handleInvalidSession(reason) }
-    return true
-  }, [token, handleInvalidSession])
+  const markRead = useCallback((conversationId: string | null) => {
+    if (!conversationId || activeIdRef.current !== conversationId || document.visibilityState !== 'visible' || !document.hasFocus()) return
+    const messages = latestMessages.current[conversationId] ?? []
+    const upTo = messages.findLast(isUnread)?.createdAt
+    if (!upTo) return
+    updateChats(all => all.map(item => item.id === conversationId ? { ...item, readUpTo: upTo } : item))
+    socketRef.current?.emit('message:read', { conversationId, upTo })
+    // In "clear" mode only unread messages are on the disk, so read ones leave it now.
+    if (readKeepMode(user.id) === 'clear') void store.removeChat(conversationId).catch(() => {})
+  }, [user.id, store, isUnread, latestMessages, updateChats])
 
-  const loadLatest = useCallback(async (conversationId: string) => {
-    setStatus('loading')
-    try {
-      const page = await fetchPage(conversationId, token)
-      if (activeIdRef.current !== conversationId) return // another chat was opened meanwhile
-      setMessages(prev => mergeMessages(prev, page.messages))
-      setHasOlder(page.hasMore)
-      setStatus('ready')
-      await markRead(conversationId)
-    } catch (reason) {
-      if (activeIdRef.current !== conversationId) return
-      setStatus('error')
-      fail(reason, 'Could not load this conversation.')
+  /**
+   * Shows messages and saves them on this device. Returns false when saving
+   * failed. Then the server must keep its copy, so it is not told.
+   */
+  const receive = useCallback(async (incoming: Message[]) => {
+    updateMessages(all => addMessages(all, incoming))
+    // Unread messages are saved in "clear" mode too. Otherwise closing the page would lose them unseen.
+    const toSave = readKeepMode(user.id) === 'save' ? incoming : incoming.filter(isUnread)
+    let saved = true
+    try { if (toSave.length) await store.save(toSave) }
+    catch {
+      saved = false
+      notify('This browser could not save your messages. Free some storage space, or leave private browsing.')
     }
-  }, [token, fail, markRead])
+    markRead(activeIdRef.current)
+    return saved
+  }, [user.id, store, isUnread, notify, markRead, updateMessages])
 
+  /** Tells the server that this device has the messages. It then deletes its copies. */
+  const confirm = useCallback(async (messages: Message[]) => {
+    const answer = await socketRef.current?.timeout(10_000).emitWithAck('message:received', { ids: messages.map(item => item.id) })
+    return Boolean(answer?.confirmed)
+  }, [])
+
+  /** Runs after every connect: loads the list, then the messages that waited on the server. */
   const catchUp = useCallback(async () => {
-    const conversationId = activeIdRef.current
-    if (conversationId && latest.current.status !== 'ready') await loadLatest(conversationId)
-    else if (conversationId) {
-      try {
-        const missed = await fetchMissed(conversationId, token, latest.current.messages)
-        if (activeIdRef.current === conversationId) {
-          const oldest = missed.messages[0]?.createdAt ?? ''
-          // If the gap was too long to fill, drop what came before it so no hole is hidden.
-          setMessages(prev => mergeMessages(missed.complete ? prev : prev.filter(item => item.createdAt >= oldest), missed.messages))
-          if (!missed.complete) setHasOlder(true)
-          await markRead(conversationId)
-        }
-      } catch (reason) { handleInvalidSession(reason) }
+    await refreshConversations() // first, because it knows what is already read
+    try {
+      for (let hasMore = true; hasMore;) {
+        const page = await api<MessagePage>('/messages/waiting', token)
+        if (!page.messages.length || !(await receive(page.messages)) || !(await confirm(page.messages))) return
+        hasMore = page.hasMore
+      }
+    } catch (reason) {
+      // What did not arrive now still waits on the server for the next connect.
+      if (isInvalidSession(reason)) onInvalidSession(errorText(reason, ''))
     }
-    await refreshConversations()
-  }, [token, loadLatest, markRead, refreshConversations, handleInvalidSession])
+  }, [token, refreshConversations, receive, confirm, onInvalidSession])
 
-  // The state changes only after the server answers, not during the effect.
-  // oxlint-disable-next-line react/set-state-in-effect
-  useEffect(() => { void refreshConversations() }, [refreshConversations])
+  useEffect(() => {
+    store.load()
+      .then(messages => updateMessages(all => addMessages(all, messages)))
+      .catch(() => notify('This browser does not let NovaChat save chats, so they disappear when you close the page.'))
+      .finally(() => { setLoaded(true); markRead(activeIdRef.current) })
+  }, [store, notify, markRead, updateMessages])
 
   useEffect(() => {
     const socket = io(socketBase, { auth: { token }, transports: ['websocket', 'polling'] })
@@ -124,28 +140,23 @@ export function useChat({ token, user, notify, onInvalidSession }: Options) {
       if (error.data?.code === 'INVALID_SESSION') onInvalidSession(error.message)
     })
 
-    socket.on('message:new', (incoming: Message) => {
-      const { conversationId } = incoming
+    socket.on('message:new', async (incoming: Message) => {
       const mine = incoming.senderId === user.id
-      if (activeIdRef.current === conversationId) {
-        setMessages(prev => mergeMessages(prev, [incoming]))
-        if (!mine) setTyping(false)
-      }
-      if (!latest.current.conversations.some(item => item.id === conversationId)) void refreshConversations()
-      else setConversations(prev => prev.map(item => item.id === conversationId
-        ? { ...item, lastMessage: incoming, unread: mine ? 0 : item.unread + 1 } : item).sort(newestFirst))
-      if (!mine) void markRead(conversationId) // puts unread back to 0 when the chat is on screen
+      if (!mine && activeIdRef.current === incoming.conversationId) setTyping(false)
+      if (!latestChats.current.some(item => item.id === incoming.conversationId)) await refreshConversations()
+      if (await receive([incoming]) && !mine) await confirm([incoming]).catch(() => {}) // the next connect confirms it
     })
-    socket.on('message:status', ({ conversationId, status: next, at }: StatusEvent) => {
-      if (conversationId !== activeIdRef.current) return
-      setMessages(prev => prev.map(item => item.senderId === user.id
-        ? { ...item, deliveredAt: item.deliveredAt ?? at, readAt: item.readAt ?? (next === 'read' ? at : null) } : item))
+    socket.on('message:status', ({ conversationId, userId, deliveredUpTo, readUpTo }: StatusEvent) => {
+      updateChats(all => all.map(item => item.id !== conversationId ? item
+        : userId === user.id ? { ...item, readUpTo: later(item.readUpTo, readUpTo) }
+          : { ...item, peerDeliveredUpTo: later(item.peerDeliveredUpTo, deliveredUpTo), peerReadUpTo: later(item.peerReadUpTo, readUpTo) }))
     })
+    socket.on('conversations:changed', () => void refreshConversations())
     socket.on('presence:update', ({ userId, online }: { userId: string; online: boolean }) => {
-      setConversations(prev => prev.map(item => item.user.id === userId ? { ...item, user: { ...item.user, online } } : item))
+      updateChats(all => all.map(item => item.user.id === userId ? { ...item, user: { ...item.user, online } } : item))
     })
     socket.on('user:updated', (person: User) => {
-      setConversations(prev => prev.map(item => item.user.id === person.id ? { ...item, user: { ...item.user, ...person } } : item))
+      updateChats(all => all.map(item => item.user.id === person.id ? { ...item, user: { ...item.user, ...person } } : item))
     })
     socket.on('typing:update', (event: TypingEvent) => {
       if (event.conversationId !== activeIdRef.current || event.userId === user.id) return
@@ -155,15 +166,24 @@ export function useChat({ token, user, notify, onInvalidSession }: Options) {
       if (event.typing) peerTypingTimer.current = window.setTimeout(() => setTyping(false), 5000)
     })
     return () => { socketRef.current = null; socket.disconnect() }
-  }, [token, user.id, catchUp, markRead, refreshConversations, onInvalidSession])
+  }, [token, user.id, catchUp, receive, confirm, refreshConversations, onInvalidSession, latestChats, updateChats])
 
   // Messages that arrived while the window was in the background count as read once the person returns.
   useEffect(() => {
-    const onReturn = () => { if (activeIdRef.current) void markRead(activeIdRef.current) }
+    const onReturn = () => markRead(activeIdRef.current)
     window.addEventListener('focus', onReturn)
     document.addEventListener('visibilitychange', onReturn)
     return () => { window.removeEventListener('focus', onReturn); document.removeEventListener('visibilitychange', onReturn) }
   }, [markRead])
+
+  const conversations = useMemo(() => chats.map((chat): Conversation => {
+    const messages = messagesByChat[chat.id] ?? []
+    return {
+      ...chat,
+      lastMessage: messages.at(-1) ?? null,
+      unread: messages.filter(item => item.senderId !== user.id && item.createdAt > chat.readUpTo).length,
+    }
+  }).sort(newestFirst), [chats, messagesByChat, user.id])
 
   const stopTyping = useCallback(() => {
     window.clearTimeout(stopTypingTimer.current)
@@ -171,45 +191,71 @@ export function useChat({ token, user, notify, onInvalidSession }: Options) {
     typingSentAt.current = 0
   }, [])
 
-  const switchTo = (conversationId: string | null) => {
+  const openConversation = (conversationId: string | null) => {
+    if (activeIdRef.current === conversationId) return
     stopTyping()
     activeIdRef.current = conversationId
     setActiveId(conversationId)
-    setMessages([])
-    setHasOlder(false)
-    setLoadingOlder(false)
     setTyping(false)
+    const all = conversationId ? messagesByChat[conversationId] ?? [] : []
+    setShownFrom(all.length > PAGE_SIZE ? all[all.length - PAGE_SIZE].createdAt : '')
+    markRead(conversationId)
   }
 
-  const openConversation = async (conversationId: string) => {
-    if (activeIdRef.current !== conversationId) switchTo(conversationId)
-    await loadLatest(conversationId)
-  }
+  const activeMessages = activeId ? messagesByChat[activeId] ?? [] : []
+  const firstShown = Math.max(0, activeMessages.findIndex(item => item.createdAt >= shownFrom))
+  const loadOlder = () => setShownFrom(firstShown > PAGE_SIZE ? activeMessages[firstShown - PAGE_SIZE].createdAt : '')
 
-  const startConversation = async (personId: string) => {
+  /** Sends one change to the server, then loads the list again. */
+  const change = async (path: string, options: RequestInit, fallback: string) => {
     try {
-      const { conversation } = await api<{ conversation: Conversation }>('/conversations', token, { method: 'POST', body: JSON.stringify({ userId: personId }) })
-      setConversations(prev => prev.some(item => item.id === conversation.id) ? prev : [{ ...conversation, lastMessage: null, unread: 0 }, ...prev])
-      void openConversation(conversation.id)
-      return true
+      const result = await api<{ status: ServerConversation['status'] }>(path, token, options)
+      await refreshConversations()
+      return result.status
     } catch (reason) {
-      fail(reason, 'Could not start this conversation.')
-      return false
+      fail(reason, fallback)
+      return null
     }
   }
 
-  const loadOlder = async () => {
-    const conversationId = activeIdRef.current
-    const before = messages[0]?.id
-    if (!conversationId || !before || loadingOlder) return
-    setLoadingOlder(true)
+  /** Opens the chat with this person, accepts their request, or sends one. */
+  const contact = async (person: User) => {
+    const existing = conversations.find(item => item.user.id === person.id)
+    if (existing?.status === 'accepted') { openConversation(existing.id); return true }
+    if (existing?.status === 'pending' && existing.requestedByMe) return false
+    const status = await change('/conversations', { method: 'POST', body: JSON.stringify({ userId: person.id }) }, 'The request was not sent.')
+    if (status === 'pending') notify(`Request sent. You can chat once ${person.name} accepts.`)
+    const chat = latestChats.current.find(item => item.user.id === person.id)
+    if (status !== 'accepted' || !chat) return false
+    openConversation(chat.id)
+    return true
+  }
+
+  const acceptRequest = async (conversationId: string) => {
+    if (await change(`/conversations/${conversationId}/accept`, { method: 'POST' }, 'The request was not accepted.')) openConversation(conversationId)
+  }
+
+  /** Declines a request, takes back your own, or ends a chat. */
+  const closeChat = (conversationId: string) => change(`/conversations/${conversationId}`, { method: 'DELETE' }, 'Nothing was changed.')
+
+  const setKeepMode = async (mode: KeepMode) => {
+    const all = Object.values(latestMessages.current).flat()
     try {
-      const page = await fetchPage(conversationId, token, { before })
-      if (activeIdRef.current !== conversationId) return
-      setMessages(prev => mergeMessages(prev, page.messages))
-      setHasOlder(page.hasMore)
-    } catch (reason) { fail(reason, 'Could not load older messages.') }
-    finally { if (activeIdRef.current === conversationId) setLoadingOlder(false) }
+      if (mode === 'save') await store.save(all)
+      else {
+        const read = all.filter(item => !isUnread(item))
+        await store.remove(read)
+      }
+      writeKeepMode(user.id, mode)
+      setKeepModeState(mode)
+    } catch { notify('This browser could not change the setting. Try again.') }
+  }
+
+  const clearMessages = async (conversationId?: string) => {
+    try {
+      await (conversationId ? store.removeChat(conversationId) : store.removeAll())
+      updateMessages(all => conversationId ? { ...all, [conversationId]: [] } : {})
+    } catch { notify('This browser could not delete the messages. Try again.') }
   }
 
   const setDraft = (value: string) => {
@@ -235,22 +281,42 @@ export function useChat({ token, user, notify, onInvalidSession }: Options) {
     const conversationId = activeId
     stopTyping()
     setDrafts(prev => ({ ...prev, [conversationId]: '' }))
+    // Sending the same text again after a lost answer uses the same id, so it cannot arrive twice.
+    const last = unconfirmed.current
+    const id = last?.conversationId === conversationId && last.content === content ? last.id : newId()
+    unconfirmed.current = null
     // If the server does not accept the message, the text goes back into that chat's box.
     const restore = (text: string) => {
       setDrafts(prev => ({ ...prev, [conversationId]: prev[conversationId] ? `${content}\n${prev[conversationId]}` : content }))
       notify(text)
     }
-    socket.timeout(10_000).emit('message:send', { conversationId, content }, (timedOut: Error | null, result?: { error?: string }) => {
-      if (timedOut) restore('Could not confirm that your message was sent. Check the chat before sending it again.')
-      else if (result?.error) restore(result.error)
+    socket.timeout(10_000).emit('message:send', { id, conversationId, content }, (timedOut: Error | null, result?: { error?: string; message?: Message }) => {
+      if (timedOut) {
+        unconfirmed.current = { id, conversationId, content }
+        restore('Could not confirm that your message was sent. You can send it again.')
+      } else if (result?.message) void receive([result.message])
+      else restore(result?.error ?? 'The message was not sent. Try again.')
     })
   }
 
+  const everything = Object.values(messagesByChat).flat()
+  const sent = everything.filter(item => item.senderId === user.id).length
+  const stats: ChatStats = {
+    chats: conversations.filter(item => item.status === 'accepted').length,
+    sent,
+    received: everything.length - sent,
+    unread: conversations.reduce((sum, item) => sum + item.unread, 0),
+  }
+
+  // A closed chat stays in the list only while this device still has its messages.
+  const visible = conversations.filter(item => item.status === 'accepted' || (item.status === 'closed' && item.lastMessage))
+
   return {
-    conversations,
-    active: conversations.find(item => item.id === activeId) ?? null,
-    messages, status, hasOlder, loadingOlder, typing, connected, draft,
-    setDraft, send, loadOlder, openConversation, startConversation,
-    closeConversation: () => switchTo(null),
+    conversations: visible,
+    requests: conversations.filter(item => item.status === 'pending'),
+    active: visible.find(item => item.id === activeId) ?? null,
+    messages: activeMessages.slice(firstShown), loading: !loaded, hasOlder: firstShown > 0,
+    typing, connected, draft, stats, keepMode,
+    setDraft, send, loadOlder, openConversation, contact, acceptRequest, closeChat, setKeepMode, clearMessages,
   }
 }

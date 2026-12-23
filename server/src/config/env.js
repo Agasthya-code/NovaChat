@@ -17,3 +17,18 @@ function readJwtSecret() {
 }
 
 export const jwtSecret = readJwtSecret()
+
+function readMongoUri() {
+  const uri = process.env.MONGODB_URI?.trim()
+  if (!uri) {
+    console.error([
+      '[NovaChat] Not starting: MONGODB_URI is missing.',
+      'On your own computer, use "npm run dev". It starts a local database for you.',
+      'On a hosting service, set MONGODB_URI to your MongoDB Atlas address.',
+    ].join('\n'))
+    process.exit(1)
+  }
+  return uri
+}
+
+export const mongoUri = readMongoUri()

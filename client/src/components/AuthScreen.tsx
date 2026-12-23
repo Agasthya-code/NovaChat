@@ -113,7 +113,7 @@ export function AuthScreen({ onAuthenticated }: { onAuthenticated: (data: AuthRe
           {registering ? 'Already have an account?' : 'New to NovaChat?'}{' '}
           <button type="button" onClick={switchMode}>{registering ? 'Sign in' : 'Create an account'}</button>
         </div>
-        <div className="auth-privacy"><Check size={14} /> Only you and the other person can open a chat</div>
+        <div className="auth-privacy"><Check size={14} /> Open to everyone. Each chat stays private to its two people.</div>
       </section>
     </main>
   )

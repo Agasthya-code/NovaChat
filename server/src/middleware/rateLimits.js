@@ -40,6 +40,16 @@ export const passwordLimiter = rateLimit({
   message: { error: 'Too many wrong passwords. Try again in 15 minutes.' },
 })
 
+/** Stops someone from sending chat requests to everyone. */
+export const requestLimiter = rateLimit({
+  ...shared,
+  windowMs: 60 * MINUTE,
+  limit: 30,
+  skipFailedRequests: true,
+  keyGenerator: req => req.userId,
+  message: { error: 'You have sent many chat requests. Try again in an hour.' },
+})
+
 export const reportLimiter = rateLimit({
   ...shared,
   windowMs: 60 * MINUTE,

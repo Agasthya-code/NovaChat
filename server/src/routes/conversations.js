@@ -1,61 +1,45 @@
 import { Router } from 'express'
-import { randomUUID } from 'node:crypto'
-import { db, isConversationMember } from '../config/database.js'
 import { authenticate } from '../middleware/auth.js'
-import { listMessages, markRead } from '../services/messages.js'
+import { requestLimiter } from '../middleware/rateLimits.js'
+import { acceptChat, closeChat, listConversations, requestChat } from '../services/conversations.js'
+import { findSession } from '../services/users.js'
+import { asText } from '../utils/validation.js'
 
 const router = Router()
 router.use(authenticate)
 
-router.get('/', (req, res) => {
-  const rows = db.prepare(`SELECT c.id, c.created_at AS createdAt, other.id AS userId, other.name, other.username, other.avatar, other.bio,
-    m.id AS lastId, m.content AS lastMessage, m.created_at AS lastAt, m.sender_id AS lastSenderId,
-    (SELECT COUNT(*) FROM messages unread WHERE unread.conversation_id = c.id AND unread.sender_id != ? AND unread.read_at IS NULL) AS unread
-    FROM conversations c
-    JOIN conversation_participants mine ON mine.conversation_id = c.id AND mine.user_id = ?
-    JOIN conversation_participants peer ON peer.conversation_id = c.id AND peer.user_id != ?
-    JOIN users other ON other.id = peer.user_id
-    LEFT JOIN messages m ON m.id = (SELECT id FROM messages WHERE conversation_id = c.id ORDER BY created_at DESC, id DESC LIMIT 1)
-    ORDER BY COALESCE(m.created_at, c.created_at) DESC`).all(req.userId, req.userId, req.userId)
-  const online = req.app.get('onlineUsers')
-  res.json({ conversations: rows.map(({ id, createdAt, userId, name, username, avatar, bio, lastId, lastMessage, lastAt, lastSenderId, unread }) => ({ id, createdAt, user: { id: userId, name, username, avatar, bio, online: online.has(userId) }, lastMessage: lastId ? { id: lastId, content: lastMessage, createdAt: lastAt, senderId: lastSenderId } : null, unread })) })
+/** Tells every open device of both people to load their list again. */
+const announceChange = (req, otherUserId) => req.app.get('io').to(`user:${req.userId}`).to(`user:${otherUserId}`).emit('conversations:changed')
+
+router.get('/', async (req, res) => {
+  res.json({ conversations: await listConversations(req.userId, req.app.get('onlineUsers')) })
 })
 
-router.post('/', (req, res) => {
-  const otherUserId = typeof req.body.userId === 'string' ? req.body.userId : ''
+// Sends a chat request. If the other person already sent one, this accepts it.
+router.post('/', requestLimiter, async (req, res) => {
+  const otherUserId = asText(req.body.userId)
   if (!otherUserId || otherUserId === req.userId) return res.status(400).json({ error: 'Choose another registered user.' })
-  const other = db.prepare('SELECT suspended_at AS suspendedAt FROM users WHERE id = ?').get(otherUserId)
-  if (!other) return res.status(404).json({ error: 'User not found.' })
-  const pairKey = [req.userId, otherUserId].sort().join(':')
-  let conversation = db.prepare('SELECT id, created_at AS createdAt FROM conversations WHERE pair_key = ?').get(pairKey)
-  if (!conversation) {
-    if (other.suspendedAt) return res.status(404).json({ error: 'User not found.' })
-    const id = randomUUID()
-    const create = db.transaction(() => {
-      db.prepare('INSERT INTO conversations (id, pair_key) VALUES (?, ?)').run(id, pairKey)
-      const addParticipant = db.prepare('INSERT INTO conversation_participants (conversation_id, user_id) VALUES (?, ?)')
-      addParticipant.run(id, req.userId)
-      addParticipant.run(id, otherUserId)
-    })
-    create()
-    conversation = db.prepare('SELECT id, created_at AS createdAt FROM conversations WHERE id = ?').get(id)
-  }
-  const user = db.prepare('SELECT id, name, username, avatar, bio FROM users WHERE id = ?').get(otherUserId)
-  res.status(201).json({ conversation: { ...conversation, user: { ...user, online: req.app.get('onlineUsers').has(user.id) } } })
+  const other = await findSession(otherUserId)
+  if (!other || other.suspendedAt) return res.status(404).json({ error: 'User not found.' })
+  const status = await requestChat(req.userId, otherUserId)
+  if (!status) return res.status(403).json({ error: 'You cannot send this person a request. They can send one to you.' })
+  announceChange(req, otherUserId)
+  res.status(201).json({ status })
 })
 
-router.get('/:id/messages', (req, res) => {
-  if (!isConversationMember(req.params.id, req.userId)) return res.status(404).json({ error: 'Conversation not found.' })
-  const limit = Math.min(Math.max(Number.parseInt(req.query.limit, 10) || 50, 1), 100)
-  const before = typeof req.query.before === 'string' ? req.query.before : ''
-  const page = listMessages(req.params.id, { limit, before })
-  if (!page) return res.status(400).json({ error: 'The "before" message was not found in this conversation.' })
-  res.json(page)
+router.post('/:id/accept', async (req, res) => {
+  const senderId = await acceptChat(req.params.id, req.userId)
+  if (!senderId) return res.status(404).json({ error: 'This request is no longer open.' })
+  announceChange(req, senderId)
+  res.json({ status: 'accepted' })
 })
 
-router.post('/:id/read', (req, res) => {
-  if (!isConversationMember(req.params.id, req.userId)) return res.status(404).json({ error: 'Conversation not found.' })
-  res.json(markRead(req.app.get('io'), req.params.id, req.userId))
+// Declines a request, takes back your own request, or ends a chat.
+router.delete('/:id', async (req, res) => {
+  const peerId = await closeChat(req.params.id, req.userId)
+  if (!peerId) return res.status(404).json({ error: 'This chat or request is no longer open.' })
+  announceChange(req, peerId)
+  res.json({ status: 'closed' })
 })
 
 export default router

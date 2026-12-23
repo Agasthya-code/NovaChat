@@ -16,14 +16,24 @@ export interface Message {
   senderId: string
   content: string
   createdAt: string
-  deliveredAt: string | null
-  readAt: string | null
 }
 
-export interface Conversation {
+/** A chat or a chat request, as the server describes it. It holds no messages. */
+export interface ServerConversation {
   id: string
+  status: 'pending' | 'accepted' | 'closed'
+  requestedByMe: boolean
   createdAt: string
   user: User
+  /** You have read every message up to this time. */
+  readUpTo: string
+  /** The same for the other person. These two decide the ticks. */
+  peerDeliveredUpTo: string
+  peerReadUpTo: string
+}
+
+/** The same chat, together with what this device knows about its messages. */
+export interface Conversation extends ServerConversation {
   lastMessage: Message | null
   unread: number
 }
@@ -33,15 +43,13 @@ export interface AuthResponse {
   user: User
 }
 
-/** `online` is only present for people who already share a chat with you. */
-export type SearchResponseUser = User
-
 export interface MessagePage {
   messages: Message[]
   hasMore: boolean
 }
 
-export interface UserStats {
+/** Counted on this device, because the server keeps no history. */
+export interface ChatStats {
   chats: number
   sent: number
   received: number
