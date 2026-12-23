@@ -36,6 +36,10 @@ function isAllowedOrigin(origin) {
 }
 const checkOrigin = (origin, callback) => callback(null, isAllowedOrigin(origin))
 const httpServer = createServer(app)
+// Node closes idle connections after 5 seconds. A request sent at that very moment would fail,
+// so stay open longer than the hosting service or browser in front does.
+httpServer.keepAliveTimeout = 120_000
+httpServer.headersTimeout = 125_000
 const io = new Server(httpServer, { cors: { origin: checkOrigin, methods: ['GET', 'POST'] }, maxHttpBufferSize: 64 * 1024 })
 const onlineUsers = new Map()
 app.set('io', io)

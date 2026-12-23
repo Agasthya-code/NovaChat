@@ -23,6 +23,13 @@ const clients = []
 const processes = []
 let mongo
 
+/** The built-in fetch, but a broken connection names the request it broke. */
+async function fetch(url, options) {
+  try { return await globalThis.fetch(url, options) } catch (error) {
+    throw new Error(`${options?.method ?? 'GET'} ${url} got no answer:`, { cause: error.cause ?? error })
+  }
+}
+
 async function freePort() {
   const listener = createNetServer()
   await new Promise((resolveListen, reject) => listener.once('error', reject).listen(0, '127.0.0.1', resolveListen))
