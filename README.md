@@ -2,6 +2,8 @@
 
 NovaChat keeps its existing React, TypeScript, and Vite client and adds an Express, MongoDB, JWT, and Socket.IO service for private one-to-one messaging.
 
+Live app: https://novachat-wheat.vercel.app. After a quiet time the free server needs about a minute to wake up.
+
 ## Run locally
 
 Use two terminals.
