@@ -73,4 +73,4 @@ The self-test starts an isolated backend and Vite server with a temporary SQLite
 
 ## Current scope
 
-Registration, login, persistent sessions, user search, one-to-one conversations, message history, live delivery, online presence, typing status, delivery/read checks, and logout are connected to the backend. File/image attachments, voice/video calls, and notification preferences are not implemented yet; their UI actions report that they are coming soon.
+Registration, login, persistent sessions, user search, one-to-one conversations, message history, live delivery, online presence, typing status, delivery/read checks, and logout are connected to the backend. File/image attachments, voice/video calls, and notification preferences are not implemented, so the interface does not show buttons for them.
